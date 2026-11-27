@@ -1,0 +1,31 @@
+name: Build EFZ Switch Native (.nro)
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build-nro:
+    runs-on: ubuntu-latest
+    container:
+      image: devkitpro/devkita64:latest
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Install Switch SDL2 & SDL2_mixer
+        run: |
+          dkp-pacman -Syu --noconfirm
+          dkp-pacman -S --noconfirm --needed switch-sdl2 switch-sdl2_mixer
+
+      - name: Build efz_switch.nro
+        run: |
+          make -j$(nproc)
+          ls -lh efz_switch.nro
+
+      - name: Upload efz_switch.nro
+        uses: actions/upload-artifact@v4
+        with:
+          name: efz_switch-nro
+          path: efz_switch.nro
