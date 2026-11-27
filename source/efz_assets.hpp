@@ -16,11 +16,11 @@ struct ColorRGBA {
 struct RawImage {
     uint16_t width = 0;
     uint16_t height = 0;
-    std::vector<uint32_t> rgba; // ABGR8888 / RGBA8888 (SDL_PIXELFORMAT_RGBA32)
+    std::vector<uint32_t> rgba; // SDL_PIXELFORMAT_RGBA32
 };
 
 struct SpritePack {
-    std::vector<ColorRGBA> palette; // up to 256 entries, index 0 = transparent
+    std::vector<ColorRGBA> palette;
     std::vector<RawImage> sprites;
 };
 
@@ -43,6 +43,9 @@ struct PatFrame {
     int32_t origin_x = 0;
     int32_t origin_y = 0;
     int32_t flags = 0;
+    int32_t hit_param = 0; // vals[10]
+    int32_t damage = 0;    // vals[12]
+    int32_t hitstun = 0;   // vals[13]
     Box pushbox;
     std::vector<Box> hurtboxes;
     std::vector<Box> hitboxes;
@@ -61,16 +64,26 @@ struct PatFile {
     const PatAnimation* find_by_id(int32_t id) const;
 };
 
-// Resolve case-insensitive relative path on case-sensitive filesystems (Switch SD / Linux).
+struct CharacterEntry {
+    std::string name;     // folder name, e.g. "MIZUKA"
+    std::string dir_path; // full path to character folder
+    std::string dat_path; // full path to <name>.dat
+    std::string pat_path; // full path to <name>.pat
+};
+
+// Case-insensitive relative path resolver for Switch SD / Linux.
 std::string resolve_path_ci(const std::string& base_dir, const std::string& rel_path);
 
-// Load uncompressed stage/UI .dat (e.g., SYSTEM/BG/bg00.dat, bottom-up BMP scanline order).
+// Scan data_root for all valid character directories containing both .dat and .pat.
+std::vector<CharacterEntry> scan_characters(const std::string& data_root);
+
+// Load uncompressed stage/UI .dat (bottom-up BMP scanline order).
 bool load_raw_dat(const std::string& path, RawImage& out, bool flip_y = true, bool transparent_zero = false);
 
-// Load RLE-compressed character sprite .dat (e.g., MIZUKA/mizuka.dat, top-down scanline order).
+// Load RLE-compressed character sprite .dat (top-down scanline order).
 bool load_sprite_dat(const std::string& path, SpritePack& out);
 
-// Load animation + hitbox/hurtbox .pat (e.g., MIZUKA/mizuka.pat).
+// Load animation + hitbox/hurtbox .pat.
 bool load_pat(const std::string& path, PatFile& out);
 
 } // namespace efz

@@ -24,7 +24,6 @@ inline int32_t read_i32_le(const uint8_t* p) {
 }
 
 inline uint32_t pack_rgba32(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
-    // Matches SDL_PIXELFORMAT_RGBA32 on little-endian ARM64/x86_64
     return static_cast<uint32_t>(r) |
            (static_cast<uint32_t>(g) << 8) |
            (static_cast<uint32_t>(b) << 16) |
@@ -48,6 +47,11 @@ std::string to_lower_ascii(std::string s) {
     return s;
 }
 
+bool ends_with_ci(const std::string& s, const std::string& suffix) {
+    if (s.size() < suffix.size()) return false;
+    return to_lower_ascii(s.substr(s.size() - suffix.size())) == to_lower_ascii(suffix);
+}
+
 } // namespace
 
 const PatAnimation* PatFile::find_by_id(int32_t id) const {
@@ -69,7 +73,6 @@ std::string resolve_path_ci(const std::string& base_dir, const std::string& rel_
         if (part.empty() || part == ".") continue;
         std::string direct = cur.empty() ? part : (cur + "/" + part);
 
-        // Try direct open / dir match first
         DIR* dir = opendir(cur.empty() ? "." : cur.c_str());
         if (!dir) {
             cur = direct;
@@ -88,6 +91,47 @@ std::string resolve_path_ci(const std::string& base_dir, const std::string& rel_
         cur = cur.empty() ? matched : (cur + "/" + matched);
     }
     return cur;
+}
+
+std::vector<CharacterEntry> scan_characters(const std::string& data_root) {
+    std::vector<CharacterEntry> list;
+    DIR* root_dir = opendir(data_root.c_str());
+    if (!root_dir) return list;
+
+    while (struct dirent* ent = readdir(root_dir)) {
+        std::string dname = ent->d_name;
+        if (dname == "." || dname == "..") continue;
+        std::string low = to_lower_ascii(dname);
+        if (low == "system" || low == "wave" || low == "source" ||
+            low == "replay" || low == "manual") {
+            continue;
+        }
+
+        std::string sub_path = data_root + "/" + dname;
+        DIR* sub = opendir(sub_path.c_str());
+        if (!sub) continue;
+
+        std::string dat_file, pat_file;
+        while (struct dirent* f = readdir(sub)) {
+            std::string fname = f->d_name;
+            if (ends_with_ci(fname, ".dat") && dat_file.empty()) {
+                dat_file = sub_path + "/" + fname;
+            } else if (ends_with_ci(fname, ".pat") && pat_file.empty()) {
+                pat_file = sub_path + "/" + fname;
+            }
+        }
+        closedir(sub);
+
+        if (!dat_file.empty() && !pat_file.empty()) {
+            list.push_back(CharacterEntry{dname, sub_path, dat_file, pat_file});
+        }
+    }
+    closedir(root_dir);
+
+    std::sort(list.begin(), list.end(), [](const CharacterEntry& a, const CharacterEntry& b) {
+        return to_lower_ascii(a.name) < to_lower_ascii(b.name);
+    });
+    return list;
 }
 
 bool load_raw_dat(const std::string& path, RawImage& out, bool flip_y, bool transparent_zero) {
@@ -229,6 +273,9 @@ bool load_pat(const std::string& path, PatFile& out) {
             f.origin_x = read_i32_le(fp + 4 * 4);
             f.origin_y = read_i32_le(fp + 5 * 4);
             f.flags = read_i32_le(fp + 9 * 4);
+            f.hit_param = read_i32_le(fp + 10 * 4);
+            f.damage = read_i32_le(fp + 12 * 4);
+            f.hitstun = read_i32_le(fp + 13 * 4);
 
             // Pushbox at int32[20..23]
             f.pushbox = Box{
@@ -238,8 +285,8 @@ bool load_pat(const std::string& path, PatFile& out) {
                 read_i32_le(fp + 23 * 4)
             };
 
-            // Hurtboxes: int32[24..43] (up to 5 boxes)
-            for (int b = 0; b < 5; ++b) {
+            // Hurtboxes: int32[24..31] (head + body)
+            for (int b = 0; b < 2; ++b) {
                 int base = 24 + b * 4;
                 Box box{
                     read_i32_le(fp + (base + 0) * 4),
@@ -250,16 +297,18 @@ bool load_pat(const std::string& path, PatFile& out) {
                 if (box.valid()) f.hurtboxes.push_back(box);
             }
 
-            // Hitboxes: int32[44..59] (up to 4 boxes)
-            for (int b = 0; b < 4; ++b) {
-                int base = 44 + b * 4;
-                Box box{
-                    read_i32_le(fp + (base + 0) * 4),
-                    read_i32_le(fp + (base + 1) * 4),
-                    read_i32_le(fp + (base + 2) * 4),
-                    read_i32_le(fp + (base + 3) * 4)
-                };
-                if (box.valid()) f.hitboxes.push_back(box);
+            // Active attack hitboxes: int32[32..59] when damage > 0
+            if (f.damage > 0) {
+                for (int b = 0; b < 7; ++b) {
+                    int base = 32 + b * 4;
+                    Box box{
+                        read_i32_le(fp + (base + 0) * 4),
+                        read_i32_le(fp + (base + 1) * 4),
+                        read_i32_le(fp + (base + 2) * 4),
+                        read_i32_le(fp + (base + 3) * 4)
+                    };
+                    if (box.valid()) f.hitboxes.push_back(box);
+                }
             }
 
             anim.frames.push_back(std::move(f));

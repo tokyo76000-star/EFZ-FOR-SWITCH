@@ -1,43 +1,23 @@
-# Eternal Fighter Zero (永恒格斗 4.02) — Nintendo Switch 原生移植工程 (v0.1)
+# Eternal Fighter Zero (永恒格斗 4.02) — Nintendo Switch 原生移植工程 (v0.2)
 
-面向 **Nintendo Switch Horizon OS（大气层 / Homebrew）** 的原生 ARM64 `.nro` 移植工程（非模拟器），直接读取原版 `D:\EFZ` 的 `.dat` / `.pat` / `.wav` 资产。
+## v0.2 新增内容
 
-## 1. GitHub 云端一键编译 `.nro`（电脑免装任何环境）
+- **全 24 角色自动扫描**：直接把你电脑 `D:\EFZ` 里所有角色文件夹拷进 `sdmc:/switch/efz/`，自动识别，按 `ZL` / `ZR` 随时切换 1P / 2P 角色（镜像对战自动给 2P 区分色调）。
+- **1P vs AI / 2P 同屏实战**：加入双方自动转身、Pushbox 身体推挤、真实 Hitbox/Hurtbox 受击判定、后退防御（减伤 + 蓝闪）、受击硬直与击退、血条 + 红血缓降 + KO 自动开下一局，以及 `WAVE/SE/` 打击与防御音效。
+- **画面与图标优化**：默认关闭调试判定框（按 `-` 随时开关），并嵌入原版 `Eternal Fighter ZERO` 256×256 封面图标（`icon.jpg`）。
 
-1. 登录 GitHub，点右上角 `+` → **New repository**，新建一个仓库（名字随便填，比如 `efz-switch-port`，公开或私有都可以）。
-2. 解压本压缩包，把 `efz-switch-port` **文件夹里面的所有内容**（包含隐藏目录 `.github/workflows/build-switch.yml`、`Makefile`、`source/` 等）上传到仓库根目录。
-   - **注意**：在网页端点 **uploading an existing file** 时，如果浏览器看不到 `.github` 文件夹，可以先传 `Makefile`、`CMakeLists.txt`、`README_ZH.md` 和 `source/`，然后在仓库点 **Add file → Create new file**，文件名输入 `.github/workflows/build-switch.yml`，把压缩包里同名文件的内容粘贴进去提交即可。
-3. 提交后点仓库顶部的 **Actions** 标签页，等待约 1 分钟跑出绿色对勾 → 点进去在底部 **Artifacts** 下载 **`efz_switch-nro`**，解压即得 **`efz_switch.nro`**。
-
-## 2. 拷贝到 Switch SD 卡运行
-
-把下载到的 `efz_switch.nro` 和你电脑 `D:\EFZ` 里的对应原版目录按如下结构放进 Switch SD 卡：
-
-```text
-sdmc:/switch/efz/
-├── efz_switch.nro
-├── MIZUKA/
-│   ├── mizuka.dat
-│   ├── mizuka.pat
-│   └── WAVE/
-│       └── 00.wav ~ 17.WAV
-├── SYSTEM/
-│   └── BG/
-│       └── bg00.dat ~ bg22.dat
-└── WAVE/
-    └── BGM/
-        └── BGM00.WAV
-```
-
-插回 Switch，在大气层 Homebrew Menu 里直接启动 **Eternal Fighter Zero (Native Port)** 即可。
-
-## 3. 手柄按键说明
+## 手柄按键说明（v0.2）
 
 | 按键 | 功能 |
 | :--- | :--- |
-| 十字键 / 左摇杆 | 移动、下蹲、跳跃 |
-| `A` / `B` / `X` / `Y` | 触发动作帧并播放角色语音 |
-| `ZL` / `ZR` | 逐组切换全部 241 组 `.pat` 动作 |
+| 十字键 / 左摇杆 | 移动、下蹲、跳跃（拉后防御） |
+| `Y` / `X` / `A` / `B` | 站立轻 / 中 / 重 / 特殊攻击（按住下方向出下段/扫腿） |
+| `ZL` / `ZR` | 切换 1P / 2P 角色（循环遍历 SD 卡内全部已拷贝角色） |
 | `L` / `R` | 切换场景背景（`bg00` ~ `bg22`） |
-| `-`（Minus） | 显示/隐藏 Pushbox（黄）、Hurtbox（绿）、Hitbox（红）判定框 |
-| `+`（Plus） | 退出返回 Homebrew Menu |
+| 右摇杆按下（`R3`） | 开关 2P AI（关闭后可接 2P 手柄双人对打） |
+| `-`（Minus） | 显示/隐藏 Pushbox（黄）、Hurtbox（绿）、Hitbox（红） |
+| `+`（Plus） | 安全退出返回 Homebrew Menu |
+
+## 更新到 GitHub 编译步骤
+
+把本包里的 `Makefile`、`icon.jpg`、`README_ZH.md` 和 `source/` 里的 3 个文件上传覆盖到你 GitHub 仓库里即可，Actions 会自动重新编译出带图标的 v0.2 `efz_switch.nro`（`.github/workflows/build-switch.yml` 保持你刚才改好的版本不用动）。
