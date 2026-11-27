@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstring>
 #include <dirent.h>
 #include <fstream>
@@ -50,6 +51,12 @@ std::string to_lower_ascii(std::string s) {
 bool ends_with_ci(const std::string& s, const std::string& suffix) {
     if (s.size() < suffix.size()) return false;
     return to_lower_ascii(s.substr(s.size() - suffix.size())) == to_lower_ascii(suffix);
+}
+
+inline bool color_close(const ColorRGBA& a, const ColorRGBA& b, int tol = 3) {
+    return std::abs(static_cast<int>(a.r) - static_cast<int>(b.r)) <= tol &&
+           std::abs(static_cast<int>(a.g) - static_cast<int>(b.g)) <= tol &&
+           std::abs(static_cast<int>(a.b) - static_cast<int>(b.b)) <= tol;
 }
 
 } // namespace
@@ -186,13 +193,21 @@ bool load_sprite_dat(const std::string& path, SpritePack& out) {
         uint8_t b = data[1 + i * 3 + 0];
         uint8_t g = data[1 + i * 3 + 1];
         uint8_t r = data[1 + i * 3 + 2];
-        uint8_t a = (i == 0) ? 0 : 255;
-        out.palette[i] = ColorRGBA{r, g, b, a};
-        pal32[i] = pack_rgba32(r, g, b, a);
+        out.palette[i] = ColorRGBA{r, g, b, (i == 0) ? static_cast<uint8_t>(0) : static_cast<uint8_t>(255)};
+    }
+
+    // EFZ uses DirectDraw RGB color-key matching palette[0] (usually cyan 0,120,140)
+    const ColorRGBA key0 = out.palette[0];
+    for (size_t i = 0; i < n_pal; ++i) {
+        if (i == 0 || color_close(out.palette[i], key0, 3)) {
+            out.palette[i].a = 0;
+        }
+        pal32[i] = pack_rgba32(out.palette[i].r, out.palette[i].g, out.palette[i].b, out.palette[i].a);
     }
 
     out.sprites.clear();
     std::vector<uint8_t> decoded;
+    bool checked_corner_key = false;
 
     while (pos + 4 <= data.size()) {
         uint16_t w = read_u16_le(&data[pos]);
@@ -223,6 +238,26 @@ bool load_sprite_dat(const std::string& path, SpritePack& out) {
 
         if (decoded.size() != total) {
             break;
+        }
+
+        // Some characters (e.g. AYU) paint transparent background using a non-zero corner index
+        if (!checked_corner_key && w >= 2 && h >= 2) {
+            checked_corner_key = true;
+            uint8_t c0 = decoded[0];
+            uint8_t c1 = decoded[w - 1];
+            uint8_t c2 = decoded[static_cast<size_t>(h - 1) * w];
+            uint8_t c3 = decoded[total - 1];
+            uint8_t bg_idx = c0;
+            int matches = (c0 == bg_idx) + (c1 == bg_idx) + (c2 == bg_idx) + (c3 == bg_idx);
+            if (matches >= 2 && out.palette[bg_idx].a != 0) {
+                const ColorRGBA key_bg = out.palette[bg_idx];
+                for (size_t i = 0; i < n_pal; ++i) {
+                    if (i == bg_idx || color_close(out.palette[i], key_bg, 3)) {
+                        out.palette[i].a = 0;
+                        pal32[i] = pack_rgba32(out.palette[i].r, out.palette[i].g, out.palette[i].b, 0);
+                    }
+                }
+            }
         }
 
         RawImage img;
