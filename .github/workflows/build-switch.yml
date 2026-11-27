@@ -14,11 +14,6 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v4
 
-      - name: Install Switch SDL2 & SDL2_mixer
-        run: |
-          dkp-pacman -Syu --noconfirm
-          dkp-pacman -S --noconfirm --needed switch-sdl2 switch-sdl2_mixer
-
       - name: Build efz_switch.nro
         run: |
           make -j$(nproc)
