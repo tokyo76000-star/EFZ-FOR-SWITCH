@@ -37,11 +37,6 @@ enum class GameMode {
     Practice
 };
 
-// Authentic EFZ Character Select step machine:
-// 1) PickP1Char (no portrait shown yet, red SELECT YOUR CHARACTER strip on left)
-// 2) PickP1Color (portrait + wing nameplate shown; Left/Right = 6 colors, Down = EDIT COLOR)
-// 3) PickP2Char (blue SELECT YOUR CHARACTER strip on right)
-// 4) PickP2Color (2P portrait + blue wing nameplate; Left/Right = 6 colors, Down = EDIT COLOR)
 enum class CharSelStep {
     PickP1Char,
     PickP1Color,
@@ -49,20 +44,22 @@ enum class CharSelStep {
     PickP2Color
 };
 
+// Exact 3x8 EFZ 4.02 Character Select grid verified against chr_sel_ob.dat icons & portraits
 constexpr const char* kGridRoster[24] = {
-    "AKANE",   "MISAKI",   "NAGAMORI",
-    "MIO",     "MAYU",     "NANASE",
-    "AYU",     "NAYUKI",   "MAKOTO",
-    "SHIORI",  "MAI",      "SAYURI",
-    "misuzu",  "kano",     "minagi",
-    "ikumi",   "EXnanase", "MIZUKA",
-    "nayukib", "mishio",   "kaori",
-    "kanna",   "RANDOM",   "akiko"
+    "NAGAMORI", "NANASE",   "AKANE",
+    "MISAKI",   "MAYU",     "MIO",
+    "AYU",      "NAYUKI",   "MAKOTO",
+    "SHIORI",   "MAI",      "SAYURI",
+    "misuzu",   "kano",     "minagi",
+    "ikumi",    "EXnanase", "MIZUKA",
+    "nayukib",  "mishio",   "kaori",
+    "kanna",    "RANDOM",   "akiko"
 };
 
+// Exact Japanese nameplate row index in SYSTEM/chr_sel_ob.dat (y = 256 + idx * 32)
 constexpr int kNameplateRow[24] = {
-    0,  1,  2,
-    3,  4,  5,
+    2,  5,  0,
+    1,  4,  3,
     7,  8,  9,
     10, 11, 12,
     16, 17, 18,
@@ -776,7 +773,7 @@ int main(int argc, char* argv[]) {
     bool audio_ok = (Mix_OpenAudio(22050, AUDIO_S16SYS, 2, 1024) == 0);
 
     SDL_Window* win = SDL_CreateWindow(
-        "Eternal Fighter Zero - Switch Native Port v0.3.2",
+        "Eternal Fighter Zero - Switch Native Port v0.3.3",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         1280, 720,
 #ifdef __SWITCH__
@@ -832,10 +829,10 @@ int main(int argc, char* argv[]) {
     GameMode mode = GameMode::Arcade;
     int title_cursor = 0;
 
-    // Character Select state (authentic EFZ flow)
     CharSelStep cs_step = CharSelStep::PickP1Char;
-    int cs_p1_slot = 6;  // AYU
+    int cs_p1_slot = 0;  // NAGAMORI
     int cs_p2_slot = 12; // misuzu
+    int strip_scroll = 0;
     ColorChoice p1_col, p2_col;
     SDL_Texture* p1_portrait_tex = nullptr;
     SDL_Texture* p2_portrait_tex = nullptr;
@@ -1026,6 +1023,8 @@ int main(int argc, char* argv[]) {
 
         // ---------------- STATE: CHARACTER SELECT (AUTHENTIC EFZ FLOW) ----------------
         if (state == AppState::CharSelect) {
+            strip_scroll = (strip_scroll + 2) % kLogicalH;
+
             if (cs_step == CharSelStep::PickP1Char || cs_step == CharSelStep::PickP2Char) {
                 int* active_slot = (cs_step == CharSelStep::PickP1Char) ? &cs_p1_slot : &cs_p2_slot;
                 int col = (*active_slot) % 3;
@@ -1047,7 +1046,6 @@ int main(int argc, char* argv[]) {
                     sounds.play(sounds.se_confirm);
                     if (cs_step == CharSelStep::PickP1Char) {
                         if (cs_p1_slot == 22) {
-                            // Random character -> jump straight to next step
                             p1_col = ColorChoice{};
                             if (mode == GameMode::Arcade) {
                                 cs_p2_slot = 22;
@@ -1073,9 +1071,6 @@ int main(int argc, char* argv[]) {
                     }
                 }
             } else {
-                // PickP1Color or PickP2Color:
-                // Left/Right = alt colors (0..5) or EDIT COLOR .pal (1..6)
-                // Down = enter EDIT COLOR, Up = return to normal 6 colors
                 bool is_p1 = (cs_step == CharSelStep::PickP1Color);
                 ColorChoice& cc = is_p1 ? p1_col : p2_col;
                 auto refresh_fn = [&]() {
@@ -1131,39 +1126,43 @@ int main(int argc, char* argv[]) {
             SDL_SetRenderDrawColor(ren, 12, 24, 60, 255);
             SDL_RenderClear(ren);
 
-            // Fixed static sunflower & sky background (bottom half of 320x480)
             if (tex_csel_bg) {
                 SDL_Rect src{0, 240, 320, 240};
                 SDL_Rect dst{0, 0, kLogicalW, kLogicalH};
                 SDL_RenderCopy(ren, tex_csel_bg, &src, &dst);
             }
 
-            // 1P Portrait (ONLY after 1P confirms character! Flipped horizontally to face center like PC original)
+            // 1P Portrait: UNFLIPPED (matches PC original!), scaled to match PC head & shoulders size
             bool show_p1_portrait = (cs_step != CharSelStep::PickP1Char) && p1_portrait_tex;
             if (show_p1_portrait) {
-                SDL_Rect dst{-140, 0, 640, 480};
-                SDL_RenderCopyEx(ren, p1_portrait_tex, nullptr, &dst, 0.0, nullptr, SDL_FLIP_HORIZONTAL);
+                SDL_Rect dst{-190, -16, 720, 540};
+                SDL_RenderCopy(ren, p1_portrait_tex, nullptr, &dst);
             }
 
-            // 2P Portrait (ONLY after 2P confirms character! Unflipped to face center)
+            // 2P Portrait: FLIPPED horizontally, symmetric on right side
             bool show_p2_portrait = (cs_step == CharSelStep::PickP2Color) && p2_portrait_tex;
             if (show_p2_portrait) {
-                SDL_Rect dst{140, 0, 640, 480};
-                SDL_RenderCopy(ren, p2_portrait_tex, nullptr, &dst);
+                SDL_Rect dst{110, -16, 720, 540};
+                SDL_RenderCopyEx(ren, p2_portrait_tex, nullptr, &dst, 0.0, nullptr, SDL_FLIP_HORIZONTAL);
             }
 
             if (tex_csel_ob) {
-                // Red "SELECT YOUR CHARACTER" strip on far left while 1P hasn't picked yet
+                // Scrolling Red "SELECT YOUR CHARACTER" strip on far left (top-to-bottom like PC!)
                 if (cs_step == CharSelStep::PickP1Char) {
                     SDL_Rect strip_src{135, 128, 18, 240};
-                    SDL_Rect strip_dst{0, 0, 36, 480};
-                    SDL_RenderCopy(ren, tex_csel_ob, &strip_src, &strip_dst);
+                    SDL_Rect d1{0, strip_scroll, 36, kLogicalH};
+                    SDL_Rect d2{0, strip_scroll - kLogicalH, 36, kLogicalH};
+                    SDL_RenderCopy(ren, tex_csel_ob, &strip_src, &d1);
+                    SDL_RenderCopy(ren, tex_csel_ob, &strip_src, &d2);
                 }
-                // Blue "SELECT YOUR CHARACTER" strip on far right while 2P hasn't picked yet
+                // Scrolling Blue "SELECT YOUR CHARACTER" strip on far right (bottom-to-top)
                 if (cs_step == CharSelStep::PickP2Char) {
                     SDL_Rect strip_src{167, 128, 18, 240};
-                    SDL_Rect strip_dst{kLogicalW - 36, 0, 36, 480};
-                    SDL_RenderCopy(ren, tex_csel_ob, &strip_src, &strip_dst);
+                    int s2 = (kLogicalH - strip_scroll) % kLogicalH;
+                    SDL_Rect d1{kLogicalW - 36, s2, 36, kLogicalH};
+                    SDL_Rect d2{kLogicalW - 36, s2 - kLogicalH, 36, kLogicalH};
+                    SDL_RenderCopy(ren, tex_csel_ob, &strip_src, &d1);
+                    SDL_RenderCopy(ren, tex_csel_ob, &strip_src, &d2);
                 }
 
                 // Center 3x8 Official Portrait Icon Grid
@@ -1173,31 +1172,42 @@ int main(int argc, char* argv[]) {
                 SDL_Rect grid_dst{grid_x, grid_y, 256, 416};
                 SDL_RenderCopy(ren, tex_csel_ob, &grid_src, &grid_dst);
 
-                // Pixel-exact staggered parallelogram cursor (even rows shifted +12px right!)
-                auto draw_cursor = [&](int slot, int cur_y_src) {
+                // Exact cursor crops (strictly < x=192 so zero white wing tip bleeds into sky!)
+                auto draw_cursor_1p = [&](int slot) {
                     int c = slot % 3;
                     int r = slot / 3;
                     int row_shift = (r % 2 == 0) ? 12 : 0;
-                    SDL_Rect csrc{129, cur_y_src, 66, 26};
-                    SDL_Rect cdst{
-                        grid_x + row_shift + c * 80 - 16,
-                        grid_y + r * 52 - 1,
-                        132, 52
-                    };
+                    SDL_Rect csrc{129, 0, 49, 26};
+                    SDL_Rect cdst{grid_x + row_shift + c * 80 - 14, grid_y + r * 52 - 1, 98, 52};
+                    SDL_RenderCopy(ren, tex_csel_ob, &csrc, &cdst);
+                };
+                auto draw_cursor_2p = [&](int slot) {
+                    int c = slot % 3;
+                    int r = slot / 3;
+                    int row_shift = (r % 2 == 0) ? 12 : 0;
+                    SDL_Rect csrc{138, 32, 52, 26};
+                    SDL_Rect cdst{grid_x + row_shift + c * 80 + 4, grid_y + r * 52 - 1, 104, 52};
+                    SDL_RenderCopy(ren, tex_csel_ob, &csrc, &cdst);
+                };
+                auto draw_cursor_both = [&](int slot) {
+                    int c = slot % 3;
+                    int r = slot / 3;
+                    int row_shift = (r % 2 == 0) ? 12 : 0;
+                    SDL_Rect csrc{129, 62, 61, 26};
+                    SDL_Rect cdst{grid_x + row_shift + c * 80 - 14, grid_y + r * 52 - 1, 122, 52};
                     SDL_RenderCopy(ren, tex_csel_ob, &csrc, &cdst);
                 };
 
                 bool show_p2_cur = (cs_step == CharSelStep::PickP2Char || cs_step == CharSelStep::PickP2Color);
                 if (show_p2_cur && cs_p1_slot == cs_p2_slot) {
-                    draw_cursor(cs_p1_slot, 62);
+                    draw_cursor_both(cs_p1_slot);
                 } else {
-                    draw_cursor(cs_p1_slot, 0);
-                    if (show_p2_cur) draw_cursor(cs_p2_slot, 32);
+                    draw_cursor_1p(cs_p1_slot);
+                    if (show_p2_cur) draw_cursor_2p(cs_p2_slot);
                 }
 
-                // 1P Wing Base + Japanese Nameplate + EDIT COLOR badge (shown after 1P confirms char)
+                // 1P Wing Base + Japanese Nameplate + EDIT COLOR badge
                 if (cs_step != CharSelStep::PickP1Char) {
-                    // Big white wing emblem behind 1P nameplate
                     SDL_Rect wsrc{192, 0, 128, 110};
                     SDL_Rect wdst{0, 276, 256, 204};
                     SDL_RenderCopy(ren, tex_csel_ob, &wsrc, &wdst);
@@ -1215,7 +1225,7 @@ int main(int argc, char* argv[]) {
                     }
                 }
 
-                // 2P Wing Base + Japanese Nameplate + EDIT COLOR badge (shown after 2P confirms char)
+                // 2P Wing Base + Japanese Nameplate + EDIT COLOR badge
                 if (cs_step == CharSelStep::PickP2Color) {
                     SDL_Rect wsrc{192, 124, 128, 110};
                     SDL_Rect wdst{kLogicalW - 256, 276, 256, 204};
