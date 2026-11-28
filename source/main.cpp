@@ -1132,18 +1132,18 @@ int main(int argc, char* argv[]) {
                 SDL_RenderCopy(ren, tex_csel_bg, &src, &dst);
             }
 
-            // 1P Portrait: UNFLIPPED (matches PC original!), scaled to match PC head & shoulders size
+            // 1P Portrait (left side): horizontally flipped to face center
             bool show_p1_portrait = (cs_step != CharSelStep::PickP1Char) && p1_portrait_tex;
             if (show_p1_portrait) {
                 SDL_Rect dst{-190, -16, 720, 540};
-                SDL_RenderCopy(ren, p1_portrait_tex, nullptr, &dst);
+                SDL_RenderCopyEx(ren, p1_portrait_tex, nullptr, &dst, 0.0, nullptr, SDL_FLIP_HORIZONTAL);
             }
 
-            // 2P Portrait: FLIPPED horizontally, symmetric on right side
+            // 2P Portrait (right side): unflipped to face center
             bool show_p2_portrait = (cs_step == CharSelStep::PickP2Color) && p2_portrait_tex;
             if (show_p2_portrait) {
                 SDL_Rect dst{110, -16, 720, 540};
-                SDL_RenderCopyEx(ren, p2_portrait_tex, nullptr, &dst, 0.0, nullptr, SDL_FLIP_HORIZONTAL);
+                SDL_RenderCopy(ren, p2_portrait_tex, nullptr, &dst);
             }
 
             if (tex_csel_ob) {
@@ -1156,7 +1156,8 @@ int main(int argc, char* argv[]) {
                     SDL_RenderCopy(ren, tex_csel_ob, &strip_src, &d2);
                 }
                 // Scrolling Blue "SELECT YOUR CHARACTER" strip on far right (bottom-to-top)
-                if (cs_step == CharSelStep::PickP2Char) {
+                // Shown immediately in VS CPU / VS HUMAN / PRACTICE until 2P confirms character
+                if (mode != GameMode::Arcade && cs_step != CharSelStep::PickP2Color) {
                     SDL_Rect strip_src{167, 128, 18, 240};
                     int s2 = (kLogicalH - strip_scroll) % kLogicalH;
                     SDL_Rect d1{kLogicalW - 36, s2, 36, kLogicalH};
