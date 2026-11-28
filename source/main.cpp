@@ -349,24 +349,6 @@ struct Fighter {
 
     const efz::PatFrame* current_frame() const {
         if (pat.patterns.empty()) return nullptr;
-        // Update Misuzu's crow companion (smooth hover behind shoulder)
-        if (has_crow && crow_pat_idx >= 0) {
-            crow_tick++;
-            float target_cx = x + (facing_right ? -62.0f : 62.0f);
-            float target_cy = y - 148.0f + std::sin(static_cast<float>(crow_tick) * 0.08f) * 10.0f;
-            crow_x += (target_cx - crow_x) * 0.09f;
-            crow_y += (target_cy - crow_y) * 0.09f;
-            const auto& canim = pat.patterns[static_cast<size_t>(crow_pat_idx)];
-            if (!canim.frames.empty()) {
-                int32_t cdur = std::max<int32_t>(1, canim.frames[static_cast<size_t>(crow_frame_idx)].duration);
-                crow_timer++;
-                if (crow_timer >= cdur) {
-                    crow_timer = 0;
-                    crow_frame_idx = (crow_frame_idx + 1) % static_cast<int32_t>(canim.frames.size());
-                }
-            }
-        }
-
         const auto& anim = pat.patterns[static_cast<size_t>(pat_idx)];
         if (anim.frames.empty()) return nullptr;
         return &anim.frames[static_cast<size_t>(frame_idx)];
@@ -521,6 +503,24 @@ struct Fighter {
 
         if (x < 48.0f) x = 48.0f;
         if (x > kLogicalW - 48.0f) x = kLogicalW - 48.0f;
+
+        // Update Misuzu's crow companion (smooth hover behind shoulder)
+        if (has_crow && crow_pat_idx >= 0) {
+            crow_tick++;
+            float target_cx = x + (facing_right ? -62.0f : 62.0f);
+            float target_cy = y - 148.0f + std::sin(static_cast<float>(crow_tick) * 0.08f) * 10.0f;
+            crow_x += (target_cx - crow_x) * 0.09f;
+            crow_y += (target_cy - crow_y) * 0.09f;
+            const auto& canim = pat.patterns[static_cast<size_t>(crow_pat_idx)];
+            if (!canim.frames.empty()) {
+                int32_t cdur = std::max<int32_t>(1, canim.frames[static_cast<size_t>(crow_frame_idx)].duration);
+                crow_timer++;
+                if (crow_timer >= cdur) {
+                    crow_timer = 0;
+                    crow_frame_idx = (crow_frame_idx + 1) % static_cast<int32_t>(canim.frames.size());
+                }
+            }
+        }
 
         const auto& anim = pat.patterns[static_cast<size_t>(pat_idx)];
         if (anim.frames.empty()) return;
