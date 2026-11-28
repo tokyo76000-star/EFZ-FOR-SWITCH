@@ -27,6 +27,7 @@ constexpr int kMaxHP = 1000;
 enum class AppState {
     Title,
     CharSelect,
+    StageSelect,
     Battle
 };
 
@@ -53,7 +54,7 @@ constexpr const char* kGridRoster[24] = {
     "misuzu",   "kano",     "minagi",
     "ikumi",    "EXnanase", "MIZUKA",
     "nayukib",  "mishio",   "kaori",
-    "kanna",    "RANDOM",   "akiko"
+    "akiko",    "RANDOM",   "kanna"
 };
 
 // Exact Japanese nameplate row index in SYSTEM/chr_sel_ob.dat (y = 256 + idx * 32)
@@ -65,7 +66,7 @@ constexpr int kNameplateRow[24] = {
     16, 17, 18,
     20, 21, 6,
     8,  14, 13,
-    19, -1, 15
+    15, -1, 19
 };
 
 std::string to_lower_str(std::string s) {
@@ -818,6 +819,17 @@ int main(int argc, char* argv[]) {
         ren, efz::resolve_path_ci(data_root, "SYSTEM/chr_sel_bg.dat"), true, false);
     SDL_Texture* tex_csel_ob = load_ui_dat(
         ren, efz::resolve_path_ci(data_root, "SYSTEM/chr_sel_ob.dat"), true, true, 255, 0, 255, false);
+    SDL_Texture* tex_stage_all = load_ui_dat(
+        ren, efz::resolve_path_ci(data_root, "SYSTEM/stage/all.dat"), true, true, 254, 0, 255, false);
+    SDL_Texture* tex_stage_preview = nullptr;
+
+    auto load_stage_preview = [&](int idx) {
+        if (tex_stage_preview) { SDL_DestroyTexture(tex_stage_preview); tex_stage_preview = nullptr; }
+        char rel[64];
+        std::snprintf(rel, sizeof(rel), "SYSTEM/stage/%02d.dat", idx);
+        tex_stage_preview = load_ui_dat(
+            ren, efz::resolve_path_ci(data_root, rel), true, true, 254, 0, 255, false);
+    };
 
     std::vector<efz::CharacterEntry> roster = efz::scan_characters(data_root);
 
@@ -866,6 +878,25 @@ int main(int argc, char* argv[]) {
 
     auto start_battle_from_slots = [&](int slot1, int slot2) {
         if (roster.empty()) return;
+
+        // Show random official NOW LOADING illustration (SYSTEM/NL/nl000.dat .. nl174.dat)
+        Uint32 load_start = SDL_GetTicks();
+        {
+            int nl_idx = std::rand() % 175;
+            char nl_rel[64];
+            std::snprintf(nl_rel, sizeof(nl_rel), "SYSTEM/NL/nl%03d.dat", nl_idx);
+            SDL_Texture* nl_tex = load_ui_dat(
+                ren, efz::resolve_path_ci(data_root, nl_rel), true, false);
+            if (nl_tex) {
+                SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
+                SDL_RenderClear(ren);
+                SDL_Rect dst{0, 0, kLogicalW, kLogicalH};
+                SDL_RenderCopy(ren, nl_tex, nullptr, &dst);
+                SDL_RenderPresent(ren);
+                SDL_DestroyTexture(nl_tex);
+            }
+        }
+
         auto resolve_slot = [&](int slot) -> int {
             if (slot == 22 || std::string(kGridRoster[slot]) == "RANDOM") {
                 return std::rand() % static_cast<int>(roster.size());
@@ -873,6 +904,9 @@ int main(int argc, char* argv[]) {
             int idx = find_roster_index_by_name(roster, kGridRoster[slot]);
             return (idx >= 0) ? idx : 0;
         };
+
+        if (bg_tex) { SDL_DestroyTexture(bg_tex); bg_tex = nullptr; }
+        bg_tex = load_stage_bg(ren, data_root, stage_idx);
 
         int idx1 = resolve_slot(slot1);
         int idx2 = resolve_slot(slot2);
@@ -885,6 +919,12 @@ int main(int argc, char* argv[]) {
         if (mode == GameMode::VsHuman) p2_ai = (pads[1] == nullptr);
         else if (mode == GameMode::Practice) p2_ai = false;
         else p2_ai = true;
+
+        // Keep NOW LOADING illustration visible at least 850ms so players see it clearly
+        Uint32 elapsed = SDL_GetTicks() - load_start;
+        if (elapsed < 850) {
+            SDL_Delay(850 - elapsed);
+        }
 
         ko_timer = 0;
         hitstop = 0;
@@ -1050,6 +1090,7 @@ int main(int argc, char* argv[]) {
                             if (mode == GameMode::Arcade) {
                                 cs_p2_slot = 22;
                                 p2_col = ColorChoice{};
+                                stage_idx = std::rand() % 23;
                                 start_battle_from_slots(cs_p1_slot, cs_p2_slot);
                             } else {
                                 cs_step = CharSelStep::PickP2Char;
@@ -1062,7 +1103,8 @@ int main(int argc, char* argv[]) {
                     } else {
                         if (cs_p2_slot == 22) {
                             p2_col = ColorChoice{};
-                            start_battle_from_slots(cs_p1_slot, cs_p2_slot);
+                            load_stage_preview(stage_idx);
+                            state = AppState::StageSelect;
                         } else {
                             p2_col = ColorChoice{};
                             refresh_p2_portrait();
@@ -1112,12 +1154,14 @@ int main(int argc, char* argv[]) {
                         if (mode == GameMode::Arcade) {
                             cs_p2_slot = 22;
                             p2_col = ColorChoice{};
+                            stage_idx = std::rand() % 23;
                             start_battle_from_slots(cs_p1_slot, cs_p2_slot);
                         } else {
                             cs_step = CharSelStep::PickP2Char;
                         }
                     } else {
-                        start_battle_from_slots(cs_p1_slot, cs_p2_slot);
+                        load_stage_preview(stage_idx);
+                        state = AppState::StageSelect;
                     }
                 }
             }
@@ -1132,17 +1176,17 @@ int main(int argc, char* argv[]) {
                 SDL_RenderCopy(ren, tex_csel_bg, &src, &dst);
             }
 
-            // 1P Portrait (left side): horizontally flipped to face center
+            // 1P Portrait (left side): exact 1:1 PC 2x scale (640x480), flipped to face center
             bool show_p1_portrait = (cs_step != CharSelStep::PickP1Char) && p1_portrait_tex;
             if (show_p1_portrait) {
-                SDL_Rect dst{-190, -16, 720, 540};
+                SDL_Rect dst{-200, 0, 640, 480};
                 SDL_RenderCopyEx(ren, p1_portrait_tex, nullptr, &dst, 0.0, nullptr, SDL_FLIP_HORIZONTAL);
             }
 
-            // 2P Portrait (right side): unflipped to face center
+            // 2P Portrait (right side): exact 1:1 PC 2x scale (640x480), unflipped to face center
             bool show_p2_portrait = (cs_step == CharSelStep::PickP2Color) && p2_portrait_tex;
             if (show_p2_portrait) {
-                SDL_Rect dst{110, -16, 720, 540};
+                SDL_Rect dst{200, 0, 640, 480};
                 SDL_RenderCopy(ren, p2_portrait_tex, nullptr, &dst);
             }
 
@@ -1166,9 +1210,9 @@ int main(int argc, char* argv[]) {
                     SDL_RenderCopy(ren, tex_csel_ob, &strip_src, &d2);
                 }
 
-                // Center 3x8 Official Portrait Icon Grid
+                // Center 3x8 Official Portrait Icon Grid (1:1 PC placement)
                 constexpr int grid_x = 192;
-                constexpr int grid_y = 26;
+                constexpr int grid_y = 18;
                 SDL_Rect grid_src{0, 10, 128, 208};
                 SDL_Rect grid_dst{grid_x, grid_y, 256, 416};
                 SDL_RenderCopy(ren, tex_csel_ob, &grid_src, &grid_dst);
@@ -1243,6 +1287,58 @@ int main(int argc, char* argv[]) {
                         SDL_Rect edst{kLogicalW - 232, 16, 232, 64};
                         SDL_RenderCopy(ren, tex_csel_ob, &esrc, &edst);
                     }
+                }
+            }
+
+            SDL_RenderPresent(ren);
+            continue;
+        }
+
+        // ---------------- STATE: STAGE SELECT (VS CPU / VS HUMAN / PRACTICE) ----------------
+        if (state == AppState::StageSelect) {
+            if (menu_up || menu_left) {
+                stage_idx = (stage_idx + 22) % 23;
+                load_stage_preview(stage_idx);
+                sounds.play(sounds.se_move);
+            } else if (menu_down || menu_right) {
+                stage_idx = (stage_idx + 1) % 23;
+                load_stage_preview(stage_idx);
+                sounds.play(sounds.se_move);
+            } else if (menu_cancel || btn_plus) {
+                sounds.play(sounds.se_cancel);
+                state = AppState::CharSelect;
+                continue;
+            } else if (menu_confirm) {
+                sounds.play(sounds.se_confirm);
+                start_battle_from_slots(cs_p1_slot, cs_p2_slot);
+                continue;
+            }
+
+            SDL_SetRenderDrawColor(ren, 12, 24, 60, 255);
+            SDL_RenderClear(ren);
+
+            // Static sunflower background
+            if (tex_csel_bg) {
+                SDL_Rect src{0, 240, 320, 240};
+                SDL_Rect dst{0, 0, kLogicalW, kLogicalH};
+                SDL_RenderCopy(ren, tex_csel_bg, &src, &dst);
+            }
+
+            // Left slanted stage preview (196x222 scaled 2x -> 392x444)
+            if (tex_stage_preview) {
+                SDL_Rect dst{0, 0, 392, 444};
+                SDL_RenderCopy(ren, tex_stage_preview, nullptr, &dst);
+            }
+
+            // Right slanted list of 7 Japanese stage name bars (centered on selected stage)
+            if (tex_stage_all) {
+                for (int d = -3; d <= 3; ++d) {
+                    int idx = (stage_idx + d + 23) % 23;
+                    int src_x = (d == 0) ? 160 : 0; // Right half = selected bright, left = unselected
+                    SDL_Rect ssrc{src_x, idx * 32, 160, 32};
+                    int row_i = d + 3; // 0..6
+                    SDL_Rect sdst{364 - row_i * 14, 18 + row_i * 64, 300, 56};
+                    SDL_RenderCopy(ren, tex_stage_all, &ssrc, &sdst);
                 }
             }
 
@@ -1332,6 +1428,8 @@ int main(int argc, char* argv[]) {
     if (tex_title_ob) SDL_DestroyTexture(tex_title_ob);
     if (tex_csel_bg) SDL_DestroyTexture(tex_csel_bg);
     if (tex_csel_ob) SDL_DestroyTexture(tex_csel_ob);
+    if (tex_stage_all) SDL_DestroyTexture(tex_stage_all);
+    if (tex_stage_preview) SDL_DestroyTexture(tex_stage_preview);
     sounds.destroy();
     p1.destroy();
     p2.destroy();
