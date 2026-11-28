@@ -19,7 +19,7 @@ INCLUDES    := source
 
 APP_TITLE   := Eternal Fighter Zero (Native Port)
 APP_AUTHOR  := EFZ-Switch-Port
-APP_VERSION := 0.2.0
+APP_VERSION := 0.3.0
 ICON        := icon.jpg
 
 PKG_CONFIG  := $(DEVKITPRO)/portlibs/switch/bin/aarch64-none-elf-pkg-config

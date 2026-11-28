@@ -8,9 +8,11 @@
 #endif
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <string>
 #include <vector>
 
@@ -22,15 +24,45 @@ constexpr int kGroundY = 432;
 constexpr int kScale = 2;
 constexpr int kMaxHP = 1000;
 
+enum class AppState {
+    Title,
+    CharSelect,
+    Battle
+};
+
+enum class GameMode {
+    Arcade,
+    VsCpu,
+    VsHuman,
+    Practice
+};
+
+// Official 3x8 EFZ 4.02 Character Select grid order matching SYSTEM/chr_sel_ob.dat
+constexpr const char* kGridRoster[24] = {
+    "AKANE",   "MISAKI",   "NAGAMORI",
+    "MIO",     "MAYU",     "NANASE",
+    "AYU",     "NAYUKI",   "MAKOTO",
+    "SHIORI",  "MAI",      "misuzu",
+    "kano",    "minagi",   "mishio",
+    "ikumi",   "EXnanase", "MIZUKA",
+    "nayukib", "SAYURI",   "kaori",
+    "kanna",   "RANDOM",   "akiko"
+};
+
+std::string to_lower_str(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
 struct InputState {
     bool left = false;
     bool right = false;
     bool down = false;
     bool up = false;
-    bool btn_a = false; // Light (Y / J)
-    bool btn_b = false; // Medium (X / K)
-    bool btn_c = false; // Heavy (A / L)
-    bool btn_d = false; // Special (B / U)
+    bool btn_a = false; // Light (Y)
+    bool btn_b = false; // Medium (X)
+    bool btn_c = false; // Heavy (A)
+    bool btn_d = false; // Special (B)
 };
 
 SDL_Texture* create_texture_from_raw(SDL_Renderer* ren, const efz::RawImage& img) {
@@ -41,6 +73,33 @@ SDL_Texture* create_texture_from_raw(SDL_Renderer* ren, const efz::RawImage& img
     SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
     SDL_UpdateTexture(tex, nullptr, img.rgba.data(), img.width * 4);
     return tex;
+}
+
+// Load a raw .dat and apply RGB color-key transparency matching a target color (or top-left pixel).
+SDL_Texture* load_ui_dat(SDL_Renderer* ren, const std::string& path, bool flip_y,
+                         bool use_key, uint8_t kr = 0, uint8_t kg = 0, uint8_t kb = 0,
+                         bool key_from_topleft = false) {
+    efz::RawImage img;
+    if (!efz::load_raw_dat(path, img, flip_y, false)) return nullptr;
+    if (use_key && !img.rgba.empty()) {
+        if (key_from_topleft) {
+            uint32_t c0 = img.rgba[0];
+            kr = static_cast<uint8_t>(c0 & 0xFF);
+            kg = static_cast<uint8_t>((c0 >> 8) & 0xFF);
+            kb = static_cast<uint8_t>((c0 >> 16) & 0xFF);
+        }
+        for (uint32_t& px : img.rgba) {
+            uint8_t r = static_cast<uint8_t>(px & 0xFF);
+            uint8_t g = static_cast<uint8_t>((px >> 8) & 0xFF);
+            uint8_t b = static_cast<uint8_t>((px >> 16) & 0xFF);
+            if (std::abs(static_cast<int>(r) - static_cast<int>(kr)) <= 4 &&
+                std::abs(static_cast<int>(g) - static_cast<int>(kg)) <= 4 &&
+                std::abs(static_cast<int>(b) - static_cast<int>(kb)) <= 4) {
+                px &= 0x00FFFFFFu; // alpha = 0
+            }
+        }
+    }
+    return create_texture_from_raw(ren, img);
 }
 
 bool rects_overlap(const SDL_Rect& a, const SDL_Rect& b) {
@@ -55,6 +114,9 @@ struct SoundBank {
     Mix_Chunk* se_hit_heavy = nullptr;
     Mix_Chunk* se_guard = nullptr;
     Mix_Chunk* se_ko = nullptr;
+    Mix_Chunk* se_move = nullptr;
+    Mix_Chunk* se_confirm = nullptr;
+    Mix_Chunk* se_cancel = nullptr;
 
     void load(const std::string& data_root) {
         std::string bgm_path = efz::resolve_path_ci(data_root, "WAVE/BGM/BGM00.WAV");
@@ -67,6 +129,13 @@ struct SoundBank {
         se_hit_heavy = Mix_LoadWAV(efz::resolve_path_ci(data_root, "WAVE/SE/01.WAV").c_str());
         se_guard     = Mix_LoadWAV(efz::resolve_path_ci(data_root, "WAVE/SE/02.WAV").c_str());
         se_ko        = Mix_LoadWAV(efz::resolve_path_ci(data_root, "WAVE/SE/05.WAV").c_str());
+        se_move      = Mix_LoadWAV(efz::resolve_path_ci(data_root, "WAVE/SE/08.WAV").c_str());
+        se_confirm   = Mix_LoadWAV(efz::resolve_path_ci(data_root, "WAVE/SE/07.WAV").c_str());
+        se_cancel    = Mix_LoadWAV(efz::resolve_path_ci(data_root, "WAVE/SE/09.WAV").c_str());
+    }
+
+    void play(Mix_Chunk* c) const {
+        if (c) Mix_PlayChannel(-1, c, 0);
     }
 
     void destroy() {
@@ -75,8 +144,12 @@ struct SoundBank {
         if (se_hit_heavy) Mix_FreeChunk(se_hit_heavy);
         if (se_guard) Mix_FreeChunk(se_guard);
         if (se_ko) Mix_FreeChunk(se_ko);
+        if (se_move) Mix_FreeChunk(se_move);
+        if (se_confirm) Mix_FreeChunk(se_confirm);
+        if (se_cancel) Mix_FreeChunk(se_cancel);
         bgm = nullptr;
         se_hit_light = se_hit_heavy = se_guard = se_ko = nullptr;
+        se_move = se_confirm = se_cancel = nullptr;
     }
 };
 
@@ -109,7 +182,6 @@ struct Fighter {
     bool flash_guard = false;
     bool mirror_tint = false;
 
-    // Simple AI state
     int ai_timer = 0;
     int ai_action = 0;
 
@@ -180,7 +252,6 @@ struct Fighter {
         return -1;
     }
 
-    // Fallback to first pattern with hitboxes if a standard ID is absent in a character
     int32_t find_attack_pattern(int32_t preferred_id) const {
         int32_t idx = find_pattern_index(preferred_id);
         if (idx >= 0) return idx;
@@ -270,9 +341,11 @@ struct Fighter {
         return (facing_right && in.left) || (!facing_right && in.right);
     }
 
-    void take_hit(int dmg, bool guarded, float attacker_x, const SoundBank& sounds) {
+    void take_hit(int dmg, bool guarded, float attacker_x, const SoundBank& sounds, bool infinite_hp) {
         int final_dmg = guarded ? std::max(5, dmg / 5) : std::max(25, dmg * 2);
-        hp = std::max(0, hp - final_dmg);
+        if (!infinite_hp) {
+            hp = std::max(0, hp - final_dmg);
+        }
         float push_dir = (x >= attacker_x) ? 1.0f : -1.0f;
         vx = push_dir * (guarded ? 4.0f : 6.5f);
         action_locked = true;
@@ -285,16 +358,15 @@ struct Fighter {
             vy = -7.0f;
             grounded = false;
             set_pattern_by_id(50, true);
-            if (sounds.se_ko) Mix_PlayChannel(-1, sounds.se_ko, 0);
+            sounds.play(sounds.se_ko);
         } else if (guarded) {
             stun_frames = 12;
             set_pattern_by_id(68, true);
-            if (sounds.se_guard) Mix_PlayChannel(-1, sounds.se_guard, 0);
+            sounds.play(sounds.se_guard);
         } else {
             stun_frames = 18;
             set_pattern_by_id(50, true);
-            Mix_Chunk* se = (dmg >= 40 && sounds.se_hit_heavy) ? sounds.se_hit_heavy : sounds.se_hit_light;
-            if (se) Mix_PlayChannel(-1, se, 0);
+            sounds.play((dmg >= 40 && sounds.se_hit_heavy) ? sounds.se_hit_heavy : sounds.se_hit_light);
         }
     }
 
@@ -314,12 +386,10 @@ struct Fighter {
                 set_pattern_by_id(0, false);
             }
         } else if (!round_over && !action_locked) {
-            // Auto face opponent when grounded and free
             if (grounded) {
                 facing_right = (opponent_x >= x);
             }
 
-            // Trigger attacks
             if (in.btn_a || in.btn_b || in.btn_c || in.btn_d) {
                 vx = 0.0f;
                 int32_t atk_id = 200;
@@ -377,7 +447,6 @@ struct Fighter {
         if (x < 48.0f) x = 48.0f;
         if (x > kLogicalW - 48.0f) x = kLogicalW - 48.0f;
 
-        // Advance animation frame
         const auto& anim = pat.patterns[static_cast<size_t>(pat_idx)];
         if (anim.frames.empty()) return;
         const auto& f = anim.frames[static_cast<size_t>(frame_idx)];
@@ -409,13 +478,9 @@ struct Fighter {
         int draw_x, draw_y, tex_w, tex_h;
         get_draw_origin(draw_x, draw_y, tex_w, tex_h);
 
-        // Apply flash or mirror tint
         if (flash_frames > 0) {
-            if (flash_guard) {
-                SDL_SetTextureColorMod(tex, 130, 190, 255);
-            } else {
-                SDL_SetTextureColorMod(tex, 255, 110, 110);
-            }
+            if (flash_guard) SDL_SetTextureColorMod(tex, 130, 190, 255);
+            else SDL_SetTextureColorMod(tex, 255, 110, 110);
         } else if (mirror_tint) {
             SDL_SetTextureColorMod(tex, 190, 210, 255);
         } else {
@@ -451,12 +516,12 @@ InputState compute_ai_input(Fighter& ai, const Fighter& target) {
         ai.ai_timer = 18 + (std::rand() % 28);
         int r = std::rand() % 100;
         if (adist > 135.0f) {
-            ai.ai_action = (r < 75) ? 1 : 0; // approach
+            ai.ai_action = (r < 75) ? 1 : 0;
         } else if (adist < 95.0f) {
-            if (r < 35) ai.ai_action = 3;      // light attack
-            else if (r < 60) ai.ai_action = 4; // medium/heavy
-            else if (r < 80) ai.ai_action = 2; // back off / guard
-            else ai.ai_action = 5;             // crouch sweep
+            if (r < 35) ai.ai_action = 3;
+            else if (r < 60) ai.ai_action = 4;
+            else if (r < 80) ai.ai_action = 2;
+            else ai.ai_action = 5;
         } else {
             if (r < 40) ai.ai_action = 1;
             else if (r < 70) ai.ai_action = 4;
@@ -465,7 +530,6 @@ InputState compute_ai_input(Fighter& ai, const Fighter& target) {
     }
     ai.ai_timer--;
 
-    // Reactively guard if opponent is attacking nearby
     if (target.action_locked && adist < 140.0f && (ai.ai_timer % 3 != 0)) {
         if (dist > 0) in.left = true;
         else in.right = true;
@@ -473,11 +537,11 @@ InputState compute_ai_input(Fighter& ai, const Fighter& target) {
     }
 
     switch (ai.ai_action) {
-        case 1: // walk toward
+        case 1:
             if (dist > 0) in.right = true;
             else in.left = true;
             break;
-        case 2: // walk away
+        case 2:
             if (dist > 0) in.left = true;
             else in.right = true;
             break;
@@ -522,7 +586,7 @@ void resolve_pushboxes(Fighter& p1, Fighter& p2) {
 }
 
 bool check_attack_hit(Fighter& atk, Fighter& def, const InputState& def_in,
-                      const SoundBank& sounds, int& hitstop) {
+                      const SoundBank& sounds, int& hitstop, bool infinite_hp) {
     if (atk.move_has_hit || def.hp <= 0) return false;
     const efz::PatFrame* af = atk.current_frame();
     const efz::PatFrame* df = def.current_frame();
@@ -540,7 +604,7 @@ bool check_attack_hit(Fighter& atk, Fighter& def, const InputState& def_in,
             if (rects_overlap(a_rc, d_rc)) {
                 atk.move_has_hit = true;
                 bool guarded = def.grounded && !def.action_locked && def.is_holding_back(def_in);
-                def.take_hit(af->damage, guarded, atk.x, sounds);
+                def.take_hit(af->damage, guarded, atk.x, sounds, infinite_hp);
                 hitstop = guarded ? 3 : 5;
                 return true;
             }
@@ -550,7 +614,6 @@ bool check_attack_hit(Fighter& atk, Fighter& def, const InputState& def_in,
 }
 
 void draw_hud(SDL_Renderer* ren, const Fighter& p1, const Fighter& p2, bool p2_ai, int ko_timer) {
-    // Top bar backing
     constexpr int bar_w = 250;
     constexpr int bar_h = 18;
     constexpr int bar_y = 22;
@@ -585,7 +648,6 @@ void draw_hud(SDL_Renderer* ren, const Fighter& p1, const Fighter& p2, bool p2_a
     draw_hp_bar(p1_x, p1.hp, p1.display_hp, true);
     draw_hp_bar(p2_x, p2.hp, p2.display_hp, false);
 
-    // Center emblem box (blue = AI, green = 2P human)
     SDL_Rect mid{kLogicalW / 2 - 18, bar_y - 4, 36, bar_h + 8};
     SDL_SetRenderDrawColor(ren, 240, 245, 255, 230);
     SDL_RenderFillRect(ren, &mid);
@@ -594,7 +656,6 @@ void draw_hud(SDL_Renderer* ren, const Fighter& p1, const Fighter& p2, bool p2_a
     else SDL_SetRenderDrawColor(ren, 45, 185, 95, 255);
     SDL_RenderFillRect(ren, &mid_in);
 
-    // Subtle KO flash banner
     if (ko_timer > 0) {
         SDL_Rect banner{0, kLogicalH / 2 - 26, kLogicalW, 52};
         SDL_SetRenderDrawColor(ren, 200, 30, 40, 140);
@@ -609,6 +670,21 @@ SDL_Texture* load_stage_bg(SDL_Renderer* ren, const std::string& data_root, int 
     efz::RawImage img;
     if (!efz::load_raw_dat(full, img, true, false)) return nullptr;
     return create_texture_from_raw(ren, img);
+}
+
+int find_roster_index_by_name(const std::vector<efz::CharacterEntry>& roster, const std::string& name) {
+    std::string low = to_lower_str(name);
+    for (size_t i = 0; i < roster.size(); ++i) {
+        if (to_lower_str(roster[i].name) == low) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+SDL_Texture* load_char_portrait(SDL_Renderer* ren, const std::string& data_root, const std::string& char_name) {
+    if (char_name == "RANDOM") return nullptr;
+    std::string rel = "SYSTEM/" + char_name + "/" + char_name + ".dat";
+    std::string full = efz::resolve_path_ci(data_root, rel);
+    return load_ui_dat(ren, full, true, true, 0, 120, 140, true);
 }
 
 InputState poll_pad_input(SDL_GameController* pad, bool prev_btns[4]) {
@@ -638,6 +714,8 @@ InputState poll_pad_input(SDL_GameController* pad, bool prev_btns[4]) {
 } // namespace
 
 int main(int argc, char* argv[]) {
+    std::srand(static_cast<unsigned>(std::time(nullptr)));
+
 #ifdef __SWITCH__
     std::string data_root = "sdmc:/switch/efz";
 #else
@@ -652,7 +730,7 @@ int main(int argc, char* argv[]) {
     bool audio_ok = (Mix_OpenAudio(22050, AUDIO_S16SYS, 2, 1024) == 0);
 
     SDL_Window* win = SDL_CreateWindow(
-        "Eternal Fighter Zero - Switch Native Port v0.2",
+        "Eternal Fighter Zero - Switch Native Port v0.3",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         1280, 720,
 #ifdef __SWITCH__
@@ -689,34 +767,89 @@ int main(int argc, char* argv[]) {
     SoundBank sounds;
     if (audio_ok) sounds.load(data_root);
 
+    // Load original Title & Character Select UI textures
+    SDL_Texture* tex_title_bg = load_ui_dat(
+        ren, efz::resolve_path_ci(data_root, "SYSTEM/title.dat"), true, false);
+    SDL_Texture* tex_title_ob = load_ui_dat(
+        ren, efz::resolve_path_ci(data_root, "SYSTEM/title_ob.dat"), true, true, 255, 255, 255, false);
+    SDL_Texture* tex_csel_bg = load_ui_dat(
+        ren, efz::resolve_path_ci(data_root, "SYSTEM/chr_sel_bg.dat"), true, false);
+    SDL_Texture* tex_csel_ob = load_ui_dat(
+        ren, efz::resolve_path_ci(data_root, "SYSTEM/chr_sel_ob.dat"), true, true, 255, 0, 255, false);
+
+    // Preload 24 character select portraits from SYSTEM/<NAME>/<name>.dat
+    SDL_Texture* portraits[24] = {};
+    for (int i = 0; i < 24; ++i) {
+        portraits[i] = load_char_portrait(ren, data_root, kGridRoster[i]);
+    }
+
+    std::vector<efz::CharacterEntry> roster = efz::scan_characters(data_root);
+
     int stage_idx = 0;
     SDL_Texture* bg_tex = load_stage_bg(ren, data_root, stage_idx);
 
-    std::vector<efz::CharacterEntry> roster = efz::scan_characters(data_root);
     Fighter p1, p2;
+    AppState state = tex_title_bg ? AppState::Title : AppState::Battle;
+    GameMode mode = GameMode::VsCpu;
 
-    if (!roster.empty()) {
-        int idx1 = 0;
-        int idx2 = (roster.size() > 1) ? 1 : 0;
-        p1.load_character(ren, roster[idx1], idx1, audio_ok);
-        p2.load_character(ren, roster[idx2], idx2, audio_ok);
-        p2.mirror_tint = (idx1 == idx2);
-    }
+    // Title menu state (0..6: ARCADE, VS CPU, VS HUMAN, PRACTICE, REPLAY, CONFIG, EXIT)
+    int title_cursor = 1; // Default to VS CPU
 
-    p1.reset_round(210.0f, true);
-    p2.reset_round(430.0f, false);
+    // Character Select state (grid 3 cols x 8 rows)
+    int cs_p1_slot = 6;  // AYU
+    int cs_p2_slot = 17; // MIZUKA
+    bool cs_p1_locked = false;
+    bool cs_p2_locked = false;
+    float cs_bg_scroll = 240.0f;
 
+    // Battle state
     bool running = true;
-    bool show_boxes = false; // Clean view by default; press Minus (-) to toggle
-    bool p2_ai = (pads[1] == nullptr);
+    bool show_boxes = false;
+    bool p2_ai = true;
     int hitstop = 0;
     int ko_timer = 0;
 
     bool prev_p1_btns[4] = {};
     bool prev_p2_btns[4] = {};
     bool prev_zl = false, prev_zr = false;
+    bool prev_dir[4] = {}; // up, down, left, right for menu edge trigger
+
+    auto start_battle_from_slots = [&](int slot1, int slot2) {
+        if (roster.empty()) return;
+        auto resolve_slot = [&](int slot) -> int {
+            if (slot == 22 || std::string(kGridRoster[slot]) == "RANDOM") {
+                return std::rand() % static_cast<int>(roster.size());
+            }
+            int idx = find_roster_index_by_name(roster, kGridRoster[slot]);
+            return (idx >= 0) ? idx : 0;
+        };
+
+        int idx1 = resolve_slot(slot1);
+        int idx2 = resolve_slot(slot2);
+        p1.load_character(ren, roster[idx1], idx1, audio_ok);
+        p2.load_character(ren, roster[idx2], idx2, audio_ok);
+        p2.mirror_tint = (idx1 == idx2);
+        p1.reset_round(210.0f, true);
+        p2.reset_round(430.0f, false);
+
+        if (mode == GameMode::VsHuman) p2_ai = (pads[1] == nullptr);
+        else if (mode == GameMode::Practice) p2_ai = false;
+        else p2_ai = true;
+
+        ko_timer = 0;
+        hitstop = 0;
+        state = AppState::Battle;
+    };
+
+    // Fallback direct start if title.dat missing
+    if (state == AppState::Battle && !roster.empty()) {
+        start_battle_from_slots(cs_p1_slot, cs_p2_slot);
+    }
 
     while (running) {
+        bool menu_up = false, menu_down = false, menu_left = false, menu_right = false;
+        bool menu_confirm = false, menu_cancel = false, btn_plus = false;
+
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
             if (ev.type == SDL_QUIT) {
@@ -726,37 +859,37 @@ int main(int argc, char* argv[]) {
                     pads[0] = SDL_GameControllerOpen(ev.cdevice.which);
                 } else if (!pads[1] && SDL_IsGameController(ev.cdevice.which)) {
                     pads[1] = SDL_GameControllerOpen(ev.cdevice.which);
-                    p2_ai = false;
                 }
             } else if (ev.type == SDL_CONTROLLERBUTTONDOWN) {
                 switch (ev.cbutton.button) {
-                    case SDL_CONTROLLER_BUTTON_START: // Plus (+)
-                        running = false;
+                    case SDL_CONTROLLER_BUTTON_START: btn_plus = true; break;
+                    case SDL_CONTROLLER_BUTTON_A: menu_confirm = true; break;
+                    case SDL_CONTROLLER_BUTTON_B: menu_cancel = true; break;
+                    case SDL_CONTROLLER_BUTTON_BACK:
+                        if (state == AppState::Battle) show_boxes = !show_boxes;
                         break;
-                    case SDL_CONTROLLER_BUTTON_BACK: // Minus (-)
-                        show_boxes = !show_boxes;
+                    case SDL_CONTROLLER_BUTTON_RIGHTSTICK:
+                        if (state == AppState::Battle) p2_ai = !p2_ai;
                         break;
-                    case SDL_CONTROLLER_BUTTON_RIGHTSTICK: // R3: Toggle 2P AI
-                        p2_ai = !p2_ai;
-                        break;
-                    case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: // L: Prev Stage
+                    case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:
                         stage_idx = (stage_idx + 22) % 23;
                         if (bg_tex) SDL_DestroyTexture(bg_tex);
                         bg_tex = load_stage_bg(ren, data_root, stage_idx);
                         break;
-                    case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: // R: Next Stage
+                    case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER:
                         stage_idx = (stage_idx + 1) % 23;
                         if (bg_tex) SDL_DestroyTexture(bg_tex);
                         bg_tex = load_stage_bg(ren, data_root, stage_idx);
                         break;
-                    default:
-                        break;
+                    default: break;
                 }
             } else if (ev.type == SDL_KEYDOWN && !ev.key.repeat) {
                 switch (ev.key.keysym.sym) {
-                    case SDLK_ESCAPE: running = false; break;
-                    case SDLK_h: show_boxes = !show_boxes; break;
-                    case SDLK_F2: p2_ai = !p2_ai; break;
+                    case SDLK_ESCAPE: btn_plus = true; break;
+                    case SDLK_RETURN: case SDLK_SPACE: case SDLK_j: menu_confirm = true; break;
+                    case SDLK_BACKSPACE: case SDLK_k: menu_cancel = true; break;
+                    case SDLK_h: if (state == AppState::Battle) show_boxes = !show_boxes; break;
+                    case SDLK_F2: if (state == AppState::Battle) p2_ai = !p2_ai; break;
                     case SDLK_q:
                         stage_idx = (stage_idx + 22) % 23;
                         if (bg_tex) SDL_DestroyTexture(bg_tex);
@@ -772,7 +905,172 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // ZL / ZR switches 1P / 2P character from scanned roster
+        // Poll directional edge triggers for Title / CharSelect menus
+        const Uint8* keys = SDL_GetKeyboardState(nullptr);
+        bool cur_up    = keys[SDL_SCANCODE_UP]    || keys[SDL_SCANCODE_W];
+        bool cur_down  = keys[SDL_SCANCODE_DOWN]  || keys[SDL_SCANCODE_S];
+        bool cur_left  = keys[SDL_SCANCODE_LEFT]  || keys[SDL_SCANCODE_A];
+        bool cur_right = keys[SDL_SCANCODE_RIGHT] || keys[SDL_SCANCODE_D];
+        if (pads[0]) {
+            Sint16 ax = SDL_GameControllerGetAxis(pads[0], SDL_CONTROLLER_AXIS_LEFTX);
+            Sint16 ay = SDL_GameControllerGetAxis(pads[0], SDL_CONTROLLER_AXIS_LEFTY);
+            cur_up    = cur_up    || SDL_GameControllerGetButton(pads[0], SDL_CONTROLLER_BUTTON_DPAD_UP)    || ay < -16000;
+            cur_down  = cur_down  || SDL_GameControllerGetButton(pads[0], SDL_CONTROLLER_BUTTON_DPAD_DOWN)  || ay > 16000;
+            cur_left  = cur_left  || SDL_GameControllerGetButton(pads[0], SDL_CONTROLLER_BUTTON_DPAD_LEFT)  || ax < -16000;
+            cur_right = cur_right || SDL_GameControllerGetButton(pads[0], SDL_CONTROLLER_BUTTON_DPAD_RIGHT) || ax > 16000;
+        }
+        menu_up    = cur_up    && !prev_dir[0];
+        menu_down  = cur_down  && !prev_dir[1];
+        menu_left  = cur_left  && !prev_dir[2];
+        menu_right = cur_right && !prev_dir[3];
+        prev_dir[0] = cur_up; prev_dir[1] = cur_down;
+        prev_dir[2] = cur_left; prev_dir[3] = cur_right;
+
+        // ---------------- STATE: TITLE SCREEN ----------------
+        if (state == AppState::Title) {
+            if (menu_up) {
+                title_cursor = (title_cursor + 6) % 7;
+                sounds.play(sounds.se_move);
+            } else if (menu_down) {
+                title_cursor = (title_cursor + 1) % 7;
+                sounds.play(sounds.se_move);
+            } else if (menu_confirm || btn_plus) {
+                if (title_cursor == 6) {
+                    running = false;
+                } else if (title_cursor <= 3) {
+                    sounds.play(sounds.se_confirm);
+                    if (title_cursor == 0) mode = GameMode::Arcade;
+                    else if (title_cursor == 1) mode = GameMode::VsCpu;
+                    else if (title_cursor == 2) mode = GameMode::VsHuman;
+                    else mode = GameMode::Practice;
+                    cs_p1_locked = false;
+                    cs_p2_locked = false;
+                    state = AppState::CharSelect;
+                } else {
+                    sounds.play(sounds.se_cancel);
+                }
+            }
+
+            SDL_SetRenderDrawColor(ren, 255, 255, 255, 255);
+            SDL_RenderClear(ren);
+
+            if (tex_title_bg) {
+                SDL_Rect dst{0, 0, kLogicalW, kLogicalH};
+                SDL_RenderCopy(ren, tex_title_bg, nullptr, &dst);
+            }
+            if (tex_title_ob) {
+                // Draw 7 menu options (120x14 each, scaled 2x -> 240x28)
+                for (int i = 0; i < 7; ++i) {
+                    int row = (i == title_cursor) ? (i + 7) : i;
+                    SDL_Rect src{0, row * 14, 120, 14};
+                    SDL_Rect dst{200, 224 + i * 30, 240, 28};
+                    SDL_RenderCopy(ren, tex_title_ob, &src, &dst);
+                }
+            }
+            SDL_RenderPresent(ren);
+            continue;
+        }
+
+        // ---------------- STATE: CHARACTER SELECT ----------------
+        if (state == AppState::CharSelect) {
+            // Smooth sunflower/sky background pan
+            cs_bg_scroll -= 0.25f;
+            if (cs_bg_scroll < 0.0f) cs_bg_scroll = 240.0f;
+
+            int* active_slot = (!cs_p1_locked) ? &cs_p1_slot : &cs_p2_slot;
+            int col = (*active_slot) % 3;
+            int row = (*active_slot) / 3;
+
+            if (menu_left)  { col = (col + 2) % 3; *active_slot = row * 3 + col; sounds.play(sounds.se_move); }
+            if (menu_right) { col = (col + 1) % 3; *active_slot = row * 3 + col; sounds.play(sounds.se_move); }
+            if (menu_up)    { row = (row + 7) % 8; *active_slot = row * 3 + col; sounds.play(sounds.se_move); }
+            if (menu_down)  { row = (row + 1) % 8; *active_slot = row * 3 + col; sounds.play(sounds.se_move); }
+
+            if (menu_cancel || btn_plus) {
+                sounds.play(sounds.se_cancel);
+                if (cs_p1_locked) {
+                    cs_p1_locked = false;
+                } else {
+                    state = AppState::Title;
+                }
+            } else if (menu_confirm) {
+                sounds.play(sounds.se_confirm);
+                if (!cs_p1_locked) {
+                    cs_p1_locked = true;
+                    if (mode == GameMode::Arcade) {
+                        cs_p2_slot = 22; // Random CPU opponent in Arcade
+                        start_battle_from_slots(cs_p1_slot, cs_p2_slot);
+                    }
+                } else {
+                    cs_p2_locked = true;
+                    start_battle_from_slots(cs_p1_slot, cs_p2_slot);
+                }
+            }
+
+            SDL_SetRenderDrawColor(ren, 12, 24, 60, 255);
+            SDL_RenderClear(ren);
+
+            // Background (sunflower field & sky)
+            if (tex_csel_bg) {
+                SDL_Rect src{0, static_cast<int>(cs_bg_scroll), 320, 240};
+                SDL_Rect dst{0, 0, kLogicalW, kLogicalH};
+                SDL_RenderCopy(ren, tex_csel_bg, &src, &dst);
+            }
+
+            // Left 1P Portrait
+            if (portraits[cs_p1_slot]) {
+                SDL_Rect dst{-40, 20, 440, 330};
+                SDL_RenderCopy(ren, portraits[cs_p1_slot], nullptr, &dst);
+            }
+            // Right 2P Portrait (flipped)
+            if (portraits[cs_p2_slot]) {
+                SDL_Rect dst{240, 20, 440, 330};
+                SDL_RenderCopyEx(ren, portraits[cs_p2_slot], nullptr, &dst, 0.0, nullptr, SDL_FLIP_HORIZONTAL);
+            }
+
+            // Center 3x8 Official Portrait Icon Grid from chr_sel_ob.dat
+            if (tex_csel_ob) {
+                constexpr int grid_x = 192;
+                constexpr int grid_y = 26;
+                SDL_Rect grid_src{0, 10, 128, 208};
+                SDL_Rect grid_dst{grid_x, grid_y, 256, 416};
+                SDL_RenderCopy(ren, tex_csel_ob, &grid_src, &grid_dst);
+
+                // Draw 1P / 2P official parallelogram cursors
+                auto draw_cursor = [&](int slot, int cur_y_src) {
+                    int c = slot % 3;
+                    int r = slot / 3;
+                    SDL_Rect csrc{129, cur_y_src, 66, 26};
+                    SDL_Rect cdst{
+                        grid_x + c * 84 - 22,
+                        grid_y + r * 52 - 1,
+                        132, 52
+                    };
+                    SDL_RenderCopy(ren, tex_csel_ob, &csrc, &cdst);
+                };
+
+                if (cs_p1_slot == cs_p2_slot) {
+                    draw_cursor(cs_p1_slot, 62); // Combined 1P/2P cursor
+                } else {
+                    draw_cursor(cs_p1_slot, 0);  // 1P red cursor
+                    draw_cursor(cs_p2_slot, 32); // 2P blue cursor
+                }
+            }
+
+            SDL_RenderPresent(ren);
+            continue;
+        }
+
+        // ---------------- STATE: BATTLE ----------------
+        if (btn_plus) {
+            sounds.play(sounds.se_cancel);
+            cs_p1_locked = false;
+            cs_p2_locked = false;
+            state = AppState::CharSelect;
+            continue;
+        }
+
+        // ZL / ZR quick character swap during battle
         bool cur_zl = pads[0] && SDL_GameControllerGetAxis(pads[0], SDL_CONTROLLER_AXIS_TRIGGERLEFT) > 16000;
         bool cur_zr = pads[0] && SDL_GameControllerGetAxis(pads[0], SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 16000;
         if (!roster.empty()) {
@@ -792,18 +1090,16 @@ int main(int argc, char* argv[]) {
         prev_zl = cur_zl;
         prev_zr = cur_zr;
 
-        // Poll 1P input (Gamepad 0 + Keyboard)
         InputState in1 = poll_pad_input(pads[0], prev_p1_btns);
-        const Uint8* keys = SDL_GetKeyboardState(nullptr);
         in1.left  = in1.left  || keys[SDL_SCANCODE_A] || keys[SDL_SCANCODE_LEFT];
         in1.right = in1.right || keys[SDL_SCANCODE_D] || keys[SDL_SCANCODE_RIGHT];
         in1.down  = in1.down  || keys[SDL_SCANCODE_S] || keys[SDL_SCANCODE_DOWN];
         in1.up    = in1.up    || keys[SDL_SCANCODE_W] || keys[SDL_SCANCODE_UP];
 
-        // Poll 2P input (AI or Gamepad 1)
         InputState in2 = p2_ai ? compute_ai_input(p2, p1) : poll_pad_input(pads[1], prev_p2_btns);
 
-        bool round_over = (p1.hp <= 0 || p2.hp <= 0);
+        bool infinite_hp = (mode == GameMode::Practice);
+        bool round_over = (!infinite_hp) && (p1.hp <= 0 || p2.hp <= 0);
         if (round_over) {
             ko_timer++;
             if (ko_timer > 120) {
@@ -820,12 +1116,11 @@ int main(int argc, char* argv[]) {
             p2.update(in2, p1.x, round_over);
             resolve_pushboxes(p1, p2);
             if (!round_over) {
-                check_attack_hit(p1, p2, in2, sounds, hitstop);
-                check_attack_hit(p2, p1, in1, sounds, hitstop);
+                check_attack_hit(p1, p2, in2, sounds, hitstop, infinite_hp);
+                check_attack_hit(p2, p1, in1, sounds, hitstop, infinite_hp);
             }
         }
 
-        // Render frame
         SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
         SDL_RenderClear(ren);
 
@@ -840,6 +1135,13 @@ int main(int argc, char* argv[]) {
         SDL_RenderPresent(ren);
     }
 
+    for (int i = 0; i < 24; ++i) {
+        if (portraits[i]) SDL_DestroyTexture(portraits[i]);
+    }
+    if (tex_title_bg) SDL_DestroyTexture(tex_title_bg);
+    if (tex_title_ob) SDL_DestroyTexture(tex_title_ob);
+    if (tex_csel_bg) SDL_DestroyTexture(tex_csel_bg);
+    if (tex_csel_ob) SDL_DestroyTexture(tex_csel_ob);
     sounds.destroy();
     p1.destroy();
     p2.destroy();
