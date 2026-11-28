@@ -37,16 +37,28 @@ enum class GameMode {
     Practice
 };
 
-// Official 3x8 EFZ 4.02 Character Select grid order matching SYSTEM/chr_sel_ob.dat
+// Exact 3x8 EFZ 4.02 Character Select grid order verified against SYSTEM/chr_sel_ob.dat
 constexpr const char* kGridRoster[24] = {
     "AKANE",   "MISAKI",   "NAGAMORI",
     "MIO",     "MAYU",     "NANASE",
     "AYU",     "NAYUKI",   "MAKOTO",
-    "SHIORI",  "MAI",      "misuzu",
-    "kano",    "minagi",   "mishio",
+    "SHIORI",  "MAI",      "SAYURI",
+    "misuzu",  "kano",     "minagi",
     "ikumi",   "EXnanase", "MIZUKA",
-    "nayukib", "SAYURI",   "kaori",
+    "nayukib", "mishio",   "kaori",
     "kanna",   "RANDOM",   "akiko"
+};
+
+// Corresponding Japanese nameplate row index in SYSTEM/chr_sel_ob.dat (y = 256 + idx * 32)
+constexpr int kNameplateRow[24] = {
+    0,  1,  2,
+    3,  4,  5,
+    7,  8,  9,
+    10, 11, 12,
+    16, 17, 18,
+    20, 21, 6,
+    8,  14, 13,
+    19, -1, 15
 };
 
 std::string to_lower_str(std::string s) {
@@ -75,7 +87,6 @@ SDL_Texture* create_texture_from_raw(SDL_Renderer* ren, const efz::RawImage& img
     return tex;
 }
 
-// Load a raw .dat and apply RGB color-key transparency matching a target color (or top-left pixel).
 SDL_Texture* load_ui_dat(SDL_Renderer* ren, const std::string& path, bool flip_y,
                          bool use_key, uint8_t kr = 0, uint8_t kg = 0, uint8_t kb = 0,
                          bool key_from_topleft = false) {
@@ -95,7 +106,7 @@ SDL_Texture* load_ui_dat(SDL_Renderer* ren, const std::string& path, bool flip_y
             if (std::abs(static_cast<int>(r) - static_cast<int>(kr)) <= 4 &&
                 std::abs(static_cast<int>(g) - static_cast<int>(kg)) <= 4 &&
                 std::abs(static_cast<int>(b) - static_cast<int>(kb)) <= 4) {
-                px &= 0x00FFFFFFu; // alpha = 0
+                px &= 0x00FFFFFFu;
             }
         }
     }
@@ -730,7 +741,7 @@ int main(int argc, char* argv[]) {
     bool audio_ok = (Mix_OpenAudio(22050, AUDIO_S16SYS, 2, 1024) == 0);
 
     SDL_Window* win = SDL_CreateWindow(
-        "Eternal Fighter Zero - Switch Native Port v0.3",
+        "Eternal Fighter Zero - Switch Native Port v0.3.1",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         1280, 720,
 #ifdef __SWITCH__
@@ -767,7 +778,6 @@ int main(int argc, char* argv[]) {
     SoundBank sounds;
     if (audio_ok) sounds.load(data_root);
 
-    // Load original Title & Character Select UI textures
     SDL_Texture* tex_title_bg = load_ui_dat(
         ren, efz::resolve_path_ci(data_root, "SYSTEM/title.dat"), true, false);
     SDL_Texture* tex_title_ob = load_ui_dat(
@@ -777,7 +787,6 @@ int main(int argc, char* argv[]) {
     SDL_Texture* tex_csel_ob = load_ui_dat(
         ren, efz::resolve_path_ci(data_root, "SYSTEM/chr_sel_ob.dat"), true, true, 255, 0, 255, false);
 
-    // Preload 24 character select portraits from SYSTEM/<NAME>/<name>.dat
     SDL_Texture* portraits[24] = {};
     for (int i = 0; i < 24; ++i) {
         portraits[i] = load_char_portrait(ren, data_root, kGridRoster[i]);
@@ -792,17 +801,13 @@ int main(int argc, char* argv[]) {
     AppState state = tex_title_bg ? AppState::Title : AppState::Battle;
     GameMode mode = GameMode::VsCpu;
 
-    // Title menu state (0..6: ARCADE, VS CPU, VS HUMAN, PRACTICE, REPLAY, CONFIG, EXIT)
-    int title_cursor = 1; // Default to VS CPU
+    int title_cursor = 0; // Default to ARCADE (matches PC original)
 
-    // Character Select state (grid 3 cols x 8 rows)
     int cs_p1_slot = 6;  // AYU
-    int cs_p2_slot = 17; // MIZUKA
+    int cs_p2_slot = 12; // misuzu
     bool cs_p1_locked = false;
     bool cs_p2_locked = false;
-    float cs_bg_scroll = 240.0f;
 
-    // Battle state
     bool running = true;
     bool show_boxes = false;
     bool p2_ai = true;
@@ -812,7 +817,7 @@ int main(int argc, char* argv[]) {
     bool prev_p1_btns[4] = {};
     bool prev_p2_btns[4] = {};
     bool prev_zl = false, prev_zr = false;
-    bool prev_dir[4] = {}; // up, down, left, right for menu edge trigger
+    bool prev_dir[4] = {};
 
     auto start_battle_from_slots = [&](int slot1, int slot2) {
         if (roster.empty()) return;
@@ -841,7 +846,6 @@ int main(int argc, char* argv[]) {
         state = AppState::Battle;
     };
 
-    // Fallback direct start if title.dat missing
     if (state == AppState::Battle && !roster.empty()) {
         start_battle_from_slots(cs_p1_slot, cs_p2_slot);
     }
@@ -905,7 +909,6 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // Poll directional edge triggers for Title / CharSelect menus
         const Uint8* keys = SDL_GetKeyboardState(nullptr);
         bool cur_up    = keys[SDL_SCANCODE_UP]    || keys[SDL_SCANCODE_W];
         bool cur_down  = keys[SDL_SCANCODE_DOWN]  || keys[SDL_SCANCODE_S];
@@ -959,11 +962,11 @@ int main(int argc, char* argv[]) {
                 SDL_RenderCopy(ren, tex_title_bg, nullptr, &dst);
             }
             if (tex_title_ob) {
-                // Draw 7 menu options (120x14 each, scaled 2x -> 240x28)
+                // Exact PC original bottom-right placement (x=372, y=278+i*26)
                 for (int i = 0; i < 7; ++i) {
                     int row = (i == title_cursor) ? (i + 7) : i;
                     SDL_Rect src{0, row * 14, 120, 14};
-                    SDL_Rect dst{200, 224 + i * 30, 240, 28};
+                    SDL_Rect dst{372, 278 + i * 26, 240, 26};
                     SDL_RenderCopy(ren, tex_title_ob, &src, &dst);
                 }
             }
@@ -973,10 +976,6 @@ int main(int argc, char* argv[]) {
 
         // ---------------- STATE: CHARACTER SELECT ----------------
         if (state == AppState::CharSelect) {
-            // Smooth sunflower/sky background pan
-            cs_bg_scroll -= 0.25f;
-            if (cs_bg_scroll < 0.0f) cs_bg_scroll = 240.0f;
-
             int* active_slot = (!cs_p1_locked) ? &cs_p1_slot : &cs_p2_slot;
             int col = (*active_slot) % 3;
             int row = (*active_slot) / 3;
@@ -998,7 +997,7 @@ int main(int argc, char* argv[]) {
                 if (!cs_p1_locked) {
                     cs_p1_locked = true;
                     if (mode == GameMode::Arcade) {
-                        cs_p2_slot = 22; // Random CPU opponent in Arcade
+                        cs_p2_slot = 22; // Random opponent
                         start_battle_from_slots(cs_p1_slot, cs_p2_slot);
                     }
                 } else {
@@ -1010,25 +1009,26 @@ int main(int argc, char* argv[]) {
             SDL_SetRenderDrawColor(ren, 12, 24, 60, 255);
             SDL_RenderClear(ren);
 
-            // Background (sunflower field & sky)
+            // Fixed static sunflower & sky background matching PC original (bottom half of 320x480)
             if (tex_csel_bg) {
-                SDL_Rect src{0, static_cast<int>(cs_bg_scroll), 320, 240};
+                SDL_Rect src{0, 240, 320, 240};
                 SDL_Rect dst{0, 0, kLogicalW, kLogicalH};
                 SDL_RenderCopy(ren, tex_csel_bg, &src, &dst);
             }
 
-            // Left 1P Portrait
+            // Left 1P Portrait (flush left so face stays clear of the center grid)
             if (portraits[cs_p1_slot]) {
-                SDL_Rect dst{-40, 20, 440, 330};
+                SDL_Rect dst{-130, 0, 560, 420};
                 SDL_RenderCopy(ren, portraits[cs_p1_slot], nullptr, &dst);
             }
-            // Right 2P Portrait (flipped)
-            if (portraits[cs_p2_slot]) {
-                SDL_Rect dst{240, 20, 440, 330};
+
+            // Right 2P Portrait (shown once 1P has locked in, flush right & flipped)
+            if (cs_p1_locked && portraits[cs_p2_slot]) {
+                SDL_Rect dst{210, 0, 560, 420};
                 SDL_RenderCopyEx(ren, portraits[cs_p2_slot], nullptr, &dst, 0.0, nullptr, SDL_FLIP_HORIZONTAL);
             }
 
-            // Center 3x8 Official Portrait Icon Grid from chr_sel_ob.dat
+            // Center 3x8 Official Portrait Icon Grid + Cursors + Japanese Nameplates
             if (tex_csel_ob) {
                 constexpr int grid_x = 192;
                 constexpr int grid_y = 26;
@@ -1036,24 +1036,42 @@ int main(int argc, char* argv[]) {
                 SDL_Rect grid_dst{grid_x, grid_y, 256, 416};
                 SDL_RenderCopy(ren, tex_csel_ob, &grid_src, &grid_dst);
 
-                // Draw 1P / 2P official parallelogram cursors
+                // Calibrated parallelogram cursors aligned to 3x8 slanted boxes
                 auto draw_cursor = [&](int slot, int cur_y_src) {
                     int c = slot % 3;
                     int r = slot / 3;
                     SDL_Rect csrc{129, cur_y_src, 66, 26};
                     SDL_Rect cdst{
-                        grid_x + c * 84 - 22,
+                        grid_x + c * 85 - 14,
                         grid_y + r * 52 - 1,
                         132, 52
                     };
                     SDL_RenderCopy(ren, tex_csel_ob, &csrc, &cdst);
                 };
 
-                if (cs_p1_slot == cs_p2_slot) {
-                    draw_cursor(cs_p1_slot, 62); // Combined 1P/2P cursor
+                if (cs_p1_locked && cs_p1_slot == cs_p2_slot) {
+                    draw_cursor(cs_p1_slot, 62);
                 } else {
-                    draw_cursor(cs_p1_slot, 0);  // 1P red cursor
-                    draw_cursor(cs_p2_slot, 32); // 2P blue cursor
+                    draw_cursor(cs_p1_slot, 0);
+                    if (cs_p1_locked) draw_cursor(cs_p2_slot, 32);
+                }
+
+                // Official 1P Japanese Nameplate (bottom-left)
+                int p1_plate = kNameplateRow[cs_p1_slot];
+                if (p1_plate >= 0) {
+                    SDL_Rect nsrc{0, 256 + p1_plate * 32, 122, 32};
+                    SDL_Rect ndst{0, 412, 244, 64};
+                    SDL_RenderCopy(ren, tex_csel_ob, &nsrc, &ndst);
+                }
+
+                // Official 2P Japanese Nameplate (bottom-right, once selecting 2P)
+                if (cs_p1_locked) {
+                    int p2_plate = kNameplateRow[cs_p2_slot];
+                    if (p2_plate >= 0) {
+                        SDL_Rect nsrc{198, 256 + p2_plate * 32, 122, 32};
+                        SDL_Rect ndst{kLogicalW - 244, 412, 244, 64};
+                        SDL_RenderCopy(ren, tex_csel_ob, &nsrc, &ndst);
+                    }
                 }
             }
 
@@ -1070,7 +1088,6 @@ int main(int argc, char* argv[]) {
             continue;
         }
 
-        // ZL / ZR quick character swap during battle
         bool cur_zl = pads[0] && SDL_GameControllerGetAxis(pads[0], SDL_CONTROLLER_AXIS_TRIGGERLEFT) > 16000;
         bool cur_zr = pads[0] && SDL_GameControllerGetAxis(pads[0], SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 16000;
         if (!roster.empty()) {
