@@ -65,33 +65,25 @@ struct PatFile {
 };
 
 struct CharacterEntry {
-    std::string name;     // folder name, e.g. "MIZUKA"
-    std::string dir_path; // full path to character folder
-    std::string dat_path; // full path to <name>.dat
-    std::string pat_path; // full path to <name>.pat
+    std::string name;
+    std::string dir_path;
+    std::string dat_path;
+    std::string pat_path;
 };
 
-// Case-insensitive relative path resolver for Switch SD / Linux.
 std::string resolve_path_ci(const std::string& base_dir, const std::string& rel_path);
-
-// Scan data_root for all valid character directories containing both .dat and .pat.
 std::vector<CharacterEntry> scan_characters(const std::string& data_root);
-
-// Load an EFZ EDIT COLOR .pal file (1 byte count=40 + 40*3 BGR bytes).
 bool load_pal_file(const std::string& path, std::vector<ColorRGBA>& out_pal);
 
-// Load uncompressed stage/UI/portrait .dat (bottom-up BMP scanline order).
-// color_slot (0..5) selects one of the 6 built-in 40-color character palettes;
-// custom_pal (if non-empty, 40 entries) overrides indices 0..39 for EDIT COLOR.
 bool load_raw_dat(const std::string& path, RawImage& out, bool flip_y = true,
                   bool transparent_zero = false, int color_slot = 0,
                   const std::vector<ColorRGBA>* custom_pal = nullptr);
 
-// Load RLE-compressed character sprite .dat (top-down scanline order) with alt/edit palette support.
+// rle_thresh: 0x80 (128) for character .dat, 81 for SYSTEM/EFFECT/effect.dat
 bool load_sprite_dat(const std::string& path, SpritePack& out, int color_slot = 0,
-                     const std::vector<ColorRGBA>* custom_pal = nullptr);
+                     const std::vector<ColorRGBA>* custom_pal = nullptr,
+                     uint8_t rle_thresh = 0x80);
 
-// Load animation + hitbox/hurtbox .pat.
 bool load_pat(const std::string& path, PatFile& out);
 
 } // namespace efz

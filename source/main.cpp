@@ -212,6 +212,15 @@ struct Fighter {
     int ai_timer = 0;
     int ai_action = 0;
 
+    // Misuzu's crow companion (Sora, pattern id=409)
+    bool has_crow = false;
+    int32_t crow_pat_idx = -1;
+    int32_t crow_frame_idx = 0;
+    int32_t crow_timer = 0;
+    float crow_x = 0.0f;
+    float crow_y = 0.0f;
+    int crow_tick = 0;
+
     void destroy() {
         for (SDL_Texture* t : textures) {
             if (t) SDL_DestroyTexture(t);
@@ -257,6 +266,19 @@ struct Fighter {
         action_locked = false;
         move_has_hit = false;
         stun_frames = 0;
+
+        // Enable Misuzu's flying crow companion (pattern id=409)
+        has_crow = false;
+        crow_pat_idx = -1;
+        if (to_lower_str(entry.name) == "misuzu") {
+            crow_pat_idx = find_pattern_index(409);
+            if (crow_pat_idx >= 0) {
+                has_crow = true;
+                crow_frame_idx = 0;
+                crow_timer = 0;
+                crow_tick = 0;
+            }
+        }
         return true;
     }
 
@@ -273,6 +295,10 @@ struct Fighter {
         move_has_hit = false;
         stun_frames = 0;
         flash_frames = 0;
+        crow_x = start_x + (face_r ? -62.0f : 62.0f);
+        crow_y = static_cast<float>(kGroundY) - 148.0f;
+        crow_frame_idx = 0;
+        crow_timer = 0;
         set_pattern_by_id(0, false);
     }
 
@@ -323,6 +349,24 @@ struct Fighter {
 
     const efz::PatFrame* current_frame() const {
         if (pat.patterns.empty()) return nullptr;
+        // Update Misuzu's crow companion (smooth hover behind shoulder)
+        if (has_crow && crow_pat_idx >= 0) {
+            crow_tick++;
+            float target_cx = x + (facing_right ? -62.0f : 62.0f);
+            float target_cy = y - 148.0f + std::sin(static_cast<float>(crow_tick) * 0.08f) * 10.0f;
+            crow_x += (target_cx - crow_x) * 0.09f;
+            crow_y += (target_cy - crow_y) * 0.09f;
+            const auto& canim = pat.patterns[static_cast<size_t>(crow_pat_idx)];
+            if (!canim.frames.empty()) {
+                int32_t cdur = std::max<int32_t>(1, canim.frames[static_cast<size_t>(crow_frame_idx)].duration);
+                crow_timer++;
+                if (crow_timer >= cdur) {
+                    crow_timer = 0;
+                    crow_frame_idx = (crow_frame_idx + 1) % static_cast<int32_t>(canim.frames.size());
+                }
+            }
+        }
+
         const auto& anim = pat.patterns[static_cast<size_t>(pat_idx)];
         if (anim.frames.empty()) return nullptr;
         return &anim.frames[static_cast<size_t>(frame_idx)];
@@ -500,6 +544,27 @@ struct Fighter {
     }
 
     void render(SDL_Renderer* ren, bool show_boxes) const {
+        if (has_crow && crow_pat_idx >= 0) {
+            const auto& canim = pat.patterns[static_cast<size_t>(crow_pat_idx)];
+            if (!canim.frames.empty()) {
+                const auto& cf = canim.frames[static_cast<size_t>(crow_frame_idx)];
+                if (cf.image_index >= 0 && static_cast<size_t>(cf.image_index) < textures.size() &&
+                    textures[static_cast<size_t>(cf.image_index)]) {
+                    SDL_Texture* ctex = textures[static_cast<size_t>(cf.image_index)];
+                    int cw = 0, ch = 0;
+                    SDL_QueryTexture(ctex, nullptr, nullptr, &cw, &ch);
+                    SDL_Rect cdst{
+                        static_cast<int>(crow_x) - cw,
+                        static_cast<int>(crow_y) - ch,
+                        cw * kScale,
+                        ch * kScale
+                    };
+                    SDL_RendererFlip cflip = facing_right ? SDL_FLIP_NONE : SDL_FLIP_HORIZONTAL;
+                    SDL_RenderCopyEx(ren, ctex, nullptr, &cdst, 0.0, nullptr, cflip);
+                }
+            }
+        }
+
         const efz::PatFrame* f = current_frame();
         if (!f) return;
         if (f->image_index < 0 || static_cast<size_t>(f->image_index) >= textures.size()) return;
@@ -644,53 +709,156 @@ bool check_attack_hit(Fighter& atk, Fighter& def, const InputState& def_in,
     return false;
 }
 
-void draw_hud(SDL_Renderer* ren, const Fighter& p1, const Fighter& p2, bool p2_ai, int ko_timer) {
-    constexpr int bar_w = 250;
-    constexpr int bar_h = 18;
-    constexpr int bar_y = 22;
-    constexpr int p1_x = 34;
-    constexpr int p2_x = kLogicalW - 34 - bar_w;
+struct AnnouncerSystem {
+    efz::PatFile pat;
+    std::vector<SDL_Texture*> textures; // indexed by effect image_index (sparse, only banner frames allocated)
 
-    auto draw_hp_bar = [&](int x, int hp, float disp_hp, bool fill_from_right) {
-        SDL_Rect border{x - 2, bar_y - 2, bar_w + 4, bar_h + 4};
-        SDL_SetRenderDrawColor(ren, 235, 240, 255, 220);
-        SDL_RenderFillRect(ren, &border);
+    // Round intro sequence: pat 21 (ROUND) -> pat 22 (GET READY? + subtitle) -> pat 25 (ATTACK!!)
+    int seq_stage = 0; // 0=ROUND, 1=GET READY, 2=ATTACK!!, 3=DONE
+    int32_t cur_pat_id = -1;
+    int32_t frame_idx = 0;
+    int32_t timer = 0;
+    bool active = false;
 
-        SDL_Rect bg{x, bar_y, bar_w, bar_h};
-        SDL_SetRenderDrawColor(ren, 35, 18, 25, 230);
-        SDL_RenderFillRect(ren, &bg);
+    void load(SDL_Renderer* ren, const std::string& data_root) {
+        std::string dat_path = efz::resolve_path_ci(data_root, "SYSTEM/EFFECT/effect.dat");
+        std::string pat_path = efz::resolve_path_ci(data_root, "SYSTEM/EFFECT/effect.pat");
+        efz::SpritePack sp;
+        if (!efz::load_pat(pat_path, pat)) return;
+        if (!efz::load_sprite_dat(dat_path, sp, 0, nullptr, 81)) return;
 
-        int red_w = static_cast<int>((disp_hp / static_cast<float>(kMaxHP)) * bar_w);
-        int cur_w = static_cast<int>((static_cast<float>(hp) / static_cast<float>(kMaxHP)) * bar_w);
+        textures.assign(sp.sprites.size(), nullptr);
+        const int32_t needed_ids[] = {21, 22, 25, 27};
+        for (int32_t pid : needed_ids) {
+            const efz::PatAnimation* anim = pat.find_by_id(pid);
+            if (!anim) continue;
+            for (const auto& f : anim->frames) {
+                if (f.image_index >= 0 && static_cast<size_t>(f.image_index) < sp.sprites.size() &&
+                    !textures[static_cast<size_t>(f.image_index)]) {
+                    textures[static_cast<size_t>(f.image_index)] =
+                        create_texture_from_raw(ren, sp.sprites[static_cast<size_t>(f.image_index)]);
+                }
+            }
+        }
+    }
 
-        SDL_Rect red_rc = fill_from_right
-            ? SDL_Rect{x + (bar_w - red_w), bar_y, red_w, bar_h}
-            : SDL_Rect{x, bar_y, red_w, bar_h};
-        SDL_SetRenderDrawColor(ren, 220, 50, 50, 240);
-        SDL_RenderFillRect(ren, &red_rc);
+    void destroy() {
+        for (SDL_Texture* t : textures) if (t) SDL_DestroyTexture(t);
+        textures.clear();
+    }
 
-        SDL_Rect hp_rc = fill_from_right
-            ? SDL_Rect{x + (bar_w - cur_w), bar_y, cur_w, bar_h}
-            : SDL_Rect{x, bar_y, cur_w, bar_h};
-        SDL_SetRenderDrawColor(ren, 250, 215, 45, 255);
-        SDL_RenderFillRect(ren, &hp_rc);
-    };
+    void start_round_intro() {
+        seq_stage = 0;
+        cur_pat_id = 21; // ROUND
+        frame_idx = 0;
+        timer = 0;
+        active = !textures.empty();
+    }
 
-    draw_hp_bar(p1_x, p1.hp, p1.display_hp, true);
-    draw_hp_bar(p2_x, p2.hp, p2.display_hp, false);
+    void start_ko() {
+        seq_stage = 10;
+        cur_pat_id = 27; // K.O.
+        frame_idx = 0;
+        timer = 0;
+        active = !textures.empty();
+    }
 
-    SDL_Rect mid{kLogicalW / 2 - 18, bar_y - 4, 36, bar_h + 8};
-    SDL_SetRenderDrawColor(ren, 240, 245, 255, 230);
-    SDL_RenderFillRect(ren, &mid);
-    SDL_Rect mid_in{kLogicalW / 2 - 15, bar_y - 1, 30, bar_h + 2};
-    if (p2_ai) SDL_SetRenderDrawColor(ren, 40, 110, 220, 255);
-    else SDL_SetRenderDrawColor(ren, 45, 185, 95, 255);
-    SDL_RenderFillRect(ren, &mid_in);
+    bool locks_combat() const {
+        return active && (seq_stage == 0 || seq_stage == 1);
+    }
 
-    if (ko_timer > 0) {
-        SDL_Rect banner{0, kLogicalH / 2 - 26, kLogicalW, 52};
-        SDL_SetRenderDrawColor(ren, 200, 30, 40, 140);
-        SDL_RenderFillRect(ren, &banner);
+    void update() {
+        if (!active) return;
+        const efz::PatAnimation* anim = pat.find_by_id(cur_pat_id);
+        if (!anim || anim->frames.empty()) { active = false; return; }
+        int32_t dur = std::max<int32_t>(1, anim->frames[static_cast<size_t>(frame_idx)].duration);
+        timer++;
+        if (timer >= dur) {
+            timer = 0;
+            frame_idx++;
+            if (frame_idx >= static_cast<int32_t>(anim->frames.size())) {
+                if (seq_stage == 0) {
+                    seq_stage = 1; cur_pat_id = 22; frame_idx = 0; // GET READY? + subtitle
+                } else if (seq_stage == 1) {
+                    seq_stage = 2; cur_pat_id = 25; frame_idx = 0; // ATTACK!!
+                } else {
+                    active = false;
+                }
+            }
+        }
+    }
+
+    void render(SDL_Renderer* ren) const {
+        if (!active) return;
+        const efz::PatAnimation* anim = pat.find_by_id(cur_pat_id);
+        if (!anim || anim->frames.empty()) return;
+        const auto& f = anim->frames[static_cast<size_t>(frame_idx)];
+        if (f.image_index < 0 || static_cast<size_t>(f.image_index) >= textures.size()) return;
+        SDL_Texture* tex = textures[static_cast<size_t>(f.image_index)];
+        if (!tex) return;
+        int w = 0, h = 0;
+        SDL_QueryTexture(tex, nullptr, nullptr, &w, &h);
+        SDL_Rect dst{
+            (kLogicalW - w * kScale) / 2,
+            (kLogicalH - h * kScale) / 2 - 20,
+            w * kScale,
+            h * kScale
+        };
+        SDL_RenderCopy(ren, tex, nullptr, &dst);
+    }
+};
+
+void draw_hud(SDL_Renderer* ren, SDL_Texture* tex_obj, const Fighter& p1, const Fighter& p2, bool p2_ai, int ko_timer) {
+    (void)p2_ai;
+    (void)ko_timer;
+    if (tex_obj) {
+        // Original EFZ top HP bar fill (yellow-orange active + red trailing) inside top frame
+        constexpr int bar_w = 240;
+        constexpr int bar_h = 16;
+        constexpr int bar_y = 20;
+        constexpr int p1_x = 34;
+        constexpr int p2_x = kLogicalW - 34 - bar_w;
+
+        auto draw_grad_bar = [&](int x, int hp, float disp_hp, bool from_right) {
+            int red_w = static_cast<int>((disp_hp / static_cast<float>(kMaxHP)) * bar_w);
+            int cur_w = static_cast<int>((static_cast<float>(hp) / static_cast<float>(kMaxHP)) * bar_w);
+            if (red_w > 0) {
+                SDL_Rect src_red{0, 88, 240, 8};
+                SDL_Rect dst_red = from_right
+                    ? SDL_Rect{x + (bar_w - red_w), bar_y, red_w, bar_h}
+                    : SDL_Rect{x, bar_y, red_w, bar_h};
+                SDL_RenderCopy(ren, tex_obj, &src_red, &dst_red);
+            }
+            if (cur_w > 0) {
+                SDL_Rect src_hp{0, 74, 240, 10};
+                SDL_Rect dst_hp = from_right
+                    ? SDL_Rect{x + (bar_w - cur_w), bar_y, cur_w, bar_h}
+                    : SDL_Rect{x, bar_y, cur_w, bar_h};
+                SDL_RenderCopy(ren, tex_obj, &src_hp, &dst_hp);
+            }
+        };
+
+        draw_grad_bar(p1_x, p1.hp, p1.display_hp, true);
+        draw_grad_bar(p2_x, p2.hp, p2.display_hp, false);
+
+        // Original top metal HP frame + center FPS trapezoid (320x42 -> 640x84)
+        SDL_Rect top_src{0, 0, 320, 42};
+        SDL_Rect top_dst{0, 0, kLogicalW, 84};
+        SDL_RenderCopy(ren, tex_obj, &top_src, &top_dst);
+
+        // Round victory diamonds under HP bar
+        SDL_Rect dia_empty{84, 148, 8, 12};
+        SDL_Rect d1a{242, 46, 16, 24}, d1b{260, 46, 16, 24};
+        SDL_Rect d2a{364, 46, 16, 24}, d2b{382, 46, 16, 24};
+        SDL_RenderCopy(ren, tex_obj, &dia_empty, &d1a);
+        SDL_RenderCopy(ren, tex_obj, &dia_empty, &d1b);
+        SDL_RenderCopy(ren, tex_obj, &dia_empty, &d2a);
+        SDL_RenderCopy(ren, tex_obj, &dia_empty, &d2b);
+
+        // Original bottom Super/IC gauge metal frame (320x31 -> 640x62)
+        SDL_Rect bot_src{0, 42, 320, 31};
+        SDL_Rect bot_dst{0, kLogicalH - 62, kLogicalW, 62};
+        SDL_RenderCopy(ren, tex_obj, &bot_src, &bot_dst);
     }
 }
 
@@ -821,6 +989,10 @@ int main(int argc, char* argv[]) {
         ren, efz::resolve_path_ci(data_root, "SYSTEM/chr_sel_ob.dat"), true, true, 255, 0, 255, false);
     SDL_Texture* tex_stage_all = load_ui_dat(
         ren, efz::resolve_path_ci(data_root, "SYSTEM/stage/all.dat"), true, true, 254, 0, 255, false);
+    SDL_Texture* tex_obj = load_ui_dat(
+        ren, efz::resolve_path_ci(data_root, "SYSTEM/object.dat"), true, true, 0, 120, 140, true);
+    AnnouncerSystem announcer;
+    announcer.load(ren, data_root);
     SDL_Texture* tex_stage_preview = nullptr;
 
     auto load_stage_preview = [&](int idx) {
@@ -928,6 +1100,7 @@ int main(int argc, char* argv[]) {
 
         ko_timer = 0;
         hitstop = 0;
+        announcer.start_round_intro();
         state = AppState::Battle;
     };
 
@@ -1179,14 +1352,14 @@ int main(int argc, char* argv[]) {
             // 1P Portrait (left side): exact 1:1 PC 2x scale (640x480), flipped to face center
             bool show_p1_portrait = (cs_step != CharSelStep::PickP1Char) && p1_portrait_tex;
             if (show_p1_portrait) {
-                SDL_Rect dst{-200, 0, 640, 480};
+                SDL_Rect dst{-256, 0, 640, 480};
                 SDL_RenderCopyEx(ren, p1_portrait_tex, nullptr, &dst, 0.0, nullptr, SDL_FLIP_HORIZONTAL);
             }
 
             // 2P Portrait (right side): exact 1:1 PC 2x scale (640x480), unflipped to face center
             bool show_p2_portrait = (cs_step == CharSelStep::PickP2Color) && p2_portrait_tex;
             if (show_p2_portrait) {
-                SDL_Rect dst{200, 0, 640, 480};
+                SDL_Rect dst{256, 0, 640, 480};
                 SDL_RenderCopy(ren, p2_portrait_tex, nullptr, &dst);
             }
 
@@ -1388,21 +1561,30 @@ int main(int argc, char* argv[]) {
         bool infinite_hp = (mode == GameMode::Practice);
         bool round_over = (!infinite_hp) && (p1.hp <= 0 || p2.hp <= 0);
         if (round_over) {
+            if (ko_timer == 0) announcer.start_ko();
             ko_timer++;
             if (ko_timer > 120) {
                 ko_timer = 0;
                 p1.reset_round(210.0f, true);
                 p2.reset_round(430.0f, false);
+                announcer.start_round_intro();
             }
+        }
+
+        announcer.update();
+        bool intro_lock = announcer.locks_combat();
+        if (intro_lock) {
+            in1 = InputState{};
+            in2 = InputState{};
         }
 
         if (hitstop > 0) {
             hitstop--;
         } else {
-            p1.update(in1, p2.x, round_over);
-            p2.update(in2, p1.x, round_over);
+            p1.update(in1, p2.x, round_over || intro_lock);
+            p2.update(in2, p1.x, round_over || intro_lock);
             resolve_pushboxes(p1, p2);
-            if (!round_over) {
+            if (!round_over && !intro_lock) {
                 check_attack_hit(p1, p2, in2, sounds, hitstop, infinite_hp);
                 check_attack_hit(p2, p1, in1, sounds, hitstop, infinite_hp);
             }
@@ -1418,7 +1600,8 @@ int main(int argc, char* argv[]) {
 
         p1.render(ren, show_boxes);
         p2.render(ren, show_boxes);
-        draw_hud(ren, p1, p2, p2_ai, ko_timer);
+        draw_hud(ren, tex_obj, p1, p2, p2_ai, ko_timer);
+        announcer.render(ren);
         SDL_RenderPresent(ren);
     }
 
@@ -1430,6 +1613,8 @@ int main(int argc, char* argv[]) {
     if (tex_csel_ob) SDL_DestroyTexture(tex_csel_ob);
     if (tex_stage_all) SDL_DestroyTexture(tex_stage_all);
     if (tex_stage_preview) SDL_DestroyTexture(tex_stage_preview);
+    if (tex_obj) SDL_DestroyTexture(tex_obj);
+    announcer.destroy();
     sounds.destroy();
     p1.destroy();
     p2.destroy();

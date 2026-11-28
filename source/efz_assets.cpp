@@ -174,7 +174,6 @@ bool load_raw_dat(const std::string& path, RawImage& out, bool flip_y, bool tran
         pal_rgba[i] = ColorRGBA{r, g, b, 255};
     }
 
-    // Apply built-in alt color slot (0..5, 40 colors per slot) or EDIT COLOR .pal override
     if (custom_pal && !custom_pal->empty()) {
         size_t n = std::min<size_t>(40, custom_pal->size());
         for (size_t i = 0; i < n; ++i) {
@@ -214,7 +213,7 @@ bool load_raw_dat(const std::string& path, RawImage& out, bool flip_y, bool tran
 }
 
 bool load_sprite_dat(const std::string& path, SpritePack& out, int color_slot,
-                     const std::vector<ColorRGBA>* custom_pal) {
+                     const std::vector<ColorRGBA>* custom_pal, uint8_t rle_thresh) {
     std::vector<uint8_t> data;
     if (!read_file_bytes(path, data) || data.size() < 5) return false;
 
@@ -230,7 +229,6 @@ bool load_sprite_dat(const std::string& path, SpritePack& out, int color_slot,
         out.palette[i] = ColorRGBA{r, g, b, 255};
     }
 
-    // Apply built-in 6-slot palette (40 colors each) or EDIT COLOR .pal override to slots 0..39
     if (custom_pal && !custom_pal->empty()) {
         size_t n = std::min<size_t>(40, custom_pal->size());
         for (size_t i = 0; i < n; ++i) {
@@ -266,8 +264,8 @@ bool load_sprite_dat(const std::string& path, SpritePack& out, int color_slot,
 
         while (decoded.size() < total && pos < data.size()) {
             uint8_t b = data[pos++];
-            if (b > 0x80) {
-                size_t cnt = static_cast<size_t>(b - 0x80);
+            if (b > rle_thresh) {
+                size_t cnt = static_cast<size_t>(b - rle_thresh);
                 uint8_t prev = decoded.empty() ? 0 : decoded.back();
                 if (decoded.size() + cnt > total) {
                     cnt = total - decoded.size();
@@ -284,7 +282,7 @@ bool load_sprite_dat(const std::string& path, SpritePack& out, int color_slot,
 
         if (!resolved_transparent_key && !decoded.empty()) {
             resolved_transparent_key = true;
-            uint8_t bg_idx = decoded[0];
+            uint8_t bg_idx = (rle_thresh == 81) ? 0 : decoded[0];
             const ColorRGBA key_bg = out.palette[bg_idx];
             for (size_t i = 0; i < n_pal; ++i) {
                 if (i == bg_idx || color_close(out.palette[i], key_bg, 2)) {
