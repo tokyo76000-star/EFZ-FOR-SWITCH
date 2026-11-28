@@ -141,7 +141,23 @@ std::vector<CharacterEntry> scan_characters(const std::string& data_root) {
     return list;
 }
 
-bool load_raw_dat(const std::string& path, RawImage& out, bool flip_y, bool transparent_zero) {
+bool load_pal_file(const std::string& path, std::vector<ColorRGBA>& out_pal) {
+    std::vector<uint8_t> data;
+    if (!read_file_bytes(path, data) || data.size() < 4) return false;
+    uint8_t count = data[0];
+    if (count == 0 || 1 + static_cast<size_t>(count) * 3 > data.size()) return false;
+    out_pal.resize(count);
+    for (size_t i = 0; i < count; ++i) {
+        uint8_t b = data[1 + i * 3 + 0];
+        uint8_t g = data[1 + i * 3 + 1];
+        uint8_t r = data[1 + i * 3 + 2];
+        out_pal[i] = ColorRGBA{r, g, b, 255};
+    }
+    return true;
+}
+
+bool load_raw_dat(const std::string& path, RawImage& out, bool flip_y, bool transparent_zero,
+                  int color_slot, const std::vector<ColorRGBA>* custom_pal) {
     std::vector<uint8_t> data;
     if (!read_file_bytes(path, data) || data.size() < 5) return false;
 
@@ -149,13 +165,31 @@ bool load_raw_dat(const std::string& path, RawImage& out, bool flip_y, bool tran
     size_t pal_end = 1 + static_cast<size_t>(n_pal) * 3;
     if (pal_end + 4 > data.size()) return false;
 
-    uint32_t pal[256] = {};
+    ColorRGBA pal_rgba[256];
+    for (int i = 0; i < 256; ++i) pal_rgba[i] = ColorRGBA{0, 0, 0, 255};
     for (size_t i = 0; i < n_pal; ++i) {
         uint8_t b = data[1 + i * 3 + 0];
         uint8_t g = data[1 + i * 3 + 1];
         uint8_t r = data[1 + i * 3 + 2];
-        uint8_t a = (transparent_zero && i == 0) ? 0 : 255;
-        pal[i] = pack_rgba32(r, g, b, a);
+        pal_rgba[i] = ColorRGBA{r, g, b, 255};
+    }
+
+    // Apply built-in alt color slot (0..5, 40 colors per slot) or EDIT COLOR .pal override
+    if (custom_pal && !custom_pal->empty()) {
+        size_t n = std::min<size_t>(40, custom_pal->size());
+        for (size_t i = 0; i < n; ++i) {
+            pal_rgba[i] = (*custom_pal)[i];
+        }
+    } else if (color_slot > 0 && color_slot < 6 && (color_slot * 40 + 40) <= static_cast<int>(n_pal)) {
+        for (int i = 0; i < 40; ++i) {
+            pal_rgba[i] = pal_rgba[color_slot * 40 + i];
+        }
+    }
+
+    uint32_t pal[256] = {};
+    for (int i = 0; i < 256; ++i) {
+        uint8_t a = (transparent_zero && i == 0) ? 0 : pal_rgba[i].a;
+        pal[i] = pack_rgba32(pal_rgba[i].r, pal_rgba[i].g, pal_rgba[i].b, a);
     }
 
     uint16_t w = read_u16_le(&data[pal_end]);
@@ -179,7 +213,8 @@ bool load_raw_dat(const std::string& path, RawImage& out, bool flip_y, bool tran
     return true;
 }
 
-bool load_sprite_dat(const std::string& path, SpritePack& out) {
+bool load_sprite_dat(const std::string& path, SpritePack& out, int color_slot,
+                     const std::vector<ColorRGBA>* custom_pal) {
     std::vector<uint8_t> data;
     if (!read_file_bytes(path, data) || data.size() < 5) return false;
 
@@ -187,17 +222,29 @@ bool load_sprite_dat(const std::string& path, SpritePack& out) {
     size_t pos = 1 + static_cast<size_t>(n_pal) * 3;
     if (pos > data.size()) return false;
 
-    // All palette colors start opaque; NEVER blindly make index 0 transparent
-    // because 8 characters (AYU, EXnanase, kaori, MAI, MIO, NANASE, SAYURI, SHIORI)
-    // store skin/hair colors at palette index 0.
     out.palette.assign(256, ColorRGBA{0, 0, 0, 255});
-    uint32_t pal32[256] = {};
     for (size_t i = 0; i < n_pal; ++i) {
         uint8_t b = data[1 + i * 3 + 0];
         uint8_t g = data[1 + i * 3 + 1];
         uint8_t r = data[1 + i * 3 + 2];
         out.palette[i] = ColorRGBA{r, g, b, 255};
-        pal32[i] = pack_rgba32(r, g, b, 255);
+    }
+
+    // Apply built-in 6-slot palette (40 colors each) or EDIT COLOR .pal override to slots 0..39
+    if (custom_pal && !custom_pal->empty()) {
+        size_t n = std::min<size_t>(40, custom_pal->size());
+        for (size_t i = 0; i < n; ++i) {
+            out.palette[i] = (*custom_pal)[i];
+        }
+    } else if (color_slot > 0 && color_slot < 6 && (color_slot * 40 + 40) <= static_cast<int>(n_pal)) {
+        for (int i = 0; i < 40; ++i) {
+            out.palette[i] = out.palette[color_slot * 40 + i];
+        }
+    }
+
+    uint32_t pal32[256] = {};
+    for (size_t i = 0; i < 256; ++i) {
+        pal32[i] = pack_rgba32(out.palette[i].r, out.palette[i].g, out.palette[i].b, 255);
     }
 
     out.sprites.clear();
@@ -217,8 +264,6 @@ bool load_sprite_dat(const std::string& path, SpritePack& out) {
         decoded.clear();
         decoded.reserve(total);
 
-        // Verified across all 24 EFZ characters:
-        // b > 0x80 repeats previous pixel (b - 0x80) times; b <= 0x80 is a literal pixel.
         while (decoded.size() < total && pos < data.size()) {
             uint8_t b = data[pos++];
             if (b > 0x80) {
@@ -237,8 +282,6 @@ bool load_sprite_dat(const std::string& path, SpritePack& out) {
             break;
         }
 
-        // Verified across all 24 EFZ characters: sprite 0 top-left pixel is ALWAYS
-        // the cyan color-key RGB(0, 120, 140..141).
         if (!resolved_transparent_key && !decoded.empty()) {
             resolved_transparent_key = true;
             uint8_t bg_idx = decoded[0];
@@ -303,7 +346,6 @@ bool load_pat(const std::string& path, PatFile& out) {
             f.damage = read_i32_le(fp + 12 * 4);
             f.hitstun = read_i32_le(fp + 13 * 4);
 
-            // Pushbox at int32[20..23]
             f.pushbox = Box{
                 read_i32_le(fp + 20 * 4),
                 read_i32_le(fp + 21 * 4),
@@ -311,7 +353,6 @@ bool load_pat(const std::string& path, PatFile& out) {
                 read_i32_le(fp + 23 * 4)
             };
 
-            // Hurtboxes: int32[24..31] (head + body)
             for (int b = 0; b < 2; ++b) {
                 int base = 24 + b * 4;
                 Box box{
@@ -323,7 +364,6 @@ bool load_pat(const std::string& path, PatFile& out) {
                 if (box.valid()) f.hurtboxes.push_back(box);
             }
 
-            // Active attack hitboxes: int32[32..59] when damage > 0
             if (f.damage > 0) {
                 for (int b = 0; b < 7; ++b) {
                     int base = 32 + b * 4;

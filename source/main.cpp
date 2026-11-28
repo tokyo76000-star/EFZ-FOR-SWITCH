@@ -37,7 +37,18 @@ enum class GameMode {
     Practice
 };
 
-// Exact 3x8 EFZ 4.02 Character Select grid order verified against SYSTEM/chr_sel_ob.dat
+// Authentic EFZ Character Select step machine:
+// 1) PickP1Char (no portrait shown yet, red SELECT YOUR CHARACTER strip on left)
+// 2) PickP1Color (portrait + wing nameplate shown; Left/Right = 6 colors, Down = EDIT COLOR)
+// 3) PickP2Char (blue SELECT YOUR CHARACTER strip on right)
+// 4) PickP2Color (2P portrait + blue wing nameplate; Left/Right = 6 colors, Down = EDIT COLOR)
+enum class CharSelStep {
+    PickP1Char,
+    PickP1Color,
+    PickP2Char,
+    PickP2Color
+};
+
 constexpr const char* kGridRoster[24] = {
     "AKANE",   "MISAKI",   "NAGAMORI",
     "MIO",     "MAYU",     "NANASE",
@@ -49,7 +60,6 @@ constexpr const char* kGridRoster[24] = {
     "kanna",   "RANDOM",   "akiko"
 };
 
-// Corresponding Japanese nameplate row index in SYSTEM/chr_sel_ob.dat (y = 256 + idx * 32)
 constexpr int kNameplateRow[24] = {
     0,  1,  2,
     3,  4,  5,
@@ -77,6 +87,13 @@ struct InputState {
     bool btn_d = false; // Special (B)
 };
 
+struct ColorChoice {
+    int slot = 0;         // 0..5 (built-in 6 alt colors)
+    bool edit_mode = false;
+    int edit_idx = 0;     // 0..5 -> <name>1.pal .. <name>6.pal
+    std::vector<efz::ColorRGBA> custom_pal;
+};
+
 SDL_Texture* create_texture_from_raw(SDL_Renderer* ren, const efz::RawImage& img) {
     if (img.width == 0 || img.height == 0 || img.rgba.empty()) return nullptr;
     SDL_Texture* tex = SDL_CreateTexture(
@@ -89,9 +106,10 @@ SDL_Texture* create_texture_from_raw(SDL_Renderer* ren, const efz::RawImage& img
 
 SDL_Texture* load_ui_dat(SDL_Renderer* ren, const std::string& path, bool flip_y,
                          bool use_key, uint8_t kr = 0, uint8_t kg = 0, uint8_t kb = 0,
-                         bool key_from_topleft = false) {
+                         bool key_from_topleft = false, int color_slot = 0,
+                         const std::vector<efz::ColorRGBA>* custom_pal = nullptr) {
     efz::RawImage img;
-    if (!efz::load_raw_dat(path, img, flip_y, false)) return nullptr;
+    if (!efz::load_raw_dat(path, img, flip_y, false, color_slot, custom_pal)) return nullptr;
     if (use_key && !img.rgba.empty()) {
         if (key_from_topleft) {
             uint32_t c0 = img.rgba[0];
@@ -207,14 +225,18 @@ struct Fighter {
         voices.clear();
     }
 
-    bool load_character(SDL_Renderer* ren, const efz::CharacterEntry& entry, int idx, bool audio_ok) {
+    bool load_character(SDL_Renderer* ren, const efz::CharacterEntry& entry, int idx, bool audio_ok,
+                        const ColorChoice& col) {
         destroy();
         char_name = entry.name;
         char_index = idx;
         pack.sprites.clear();
         pat.patterns.clear();
 
-        if (!efz::load_sprite_dat(entry.dat_path, pack)) return false;
+        const std::vector<efz::ColorRGBA>* cpal = (col.edit_mode && !col.custom_pal.empty())
+            ? &col.custom_pal : nullptr;
+
+        if (!efz::load_sprite_dat(entry.dat_path, pack, col.slot, cpal)) return false;
         if (!efz::load_pat(entry.pat_path, pat)) return false;
 
         textures.reserve(pack.sprites.size());
@@ -691,11 +713,24 @@ int find_roster_index_by_name(const std::vector<efz::CharacterEntry>& roster, co
     return -1;
 }
 
-SDL_Texture* load_char_portrait(SDL_Renderer* ren, const std::string& data_root, const std::string& char_name) {
+bool load_edit_palette_for_char(const std::string& data_root, const std::string& char_name,
+                                int edit_idx, std::vector<efz::ColorRGBA>& out_pal) {
+    out_pal.clear();
+    if (char_name == "RANDOM") return false;
+    char rel[128];
+    std::snprintf(rel, sizeof(rel), "%s/%s%d.pal", char_name.c_str(), char_name.c_str(), edit_idx + 1);
+    std::string full = efz::resolve_path_ci(data_root, rel);
+    return efz::load_pal_file(full, out_pal);
+}
+
+SDL_Texture* load_colored_portrait(SDL_Renderer* ren, const std::string& data_root,
+                                   const std::string& char_name, const ColorChoice& col) {
     if (char_name == "RANDOM") return nullptr;
     std::string rel = "SYSTEM/" + char_name + "/" + char_name + ".dat";
     std::string full = efz::resolve_path_ci(data_root, rel);
-    return load_ui_dat(ren, full, true, true, 0, 120, 140, true);
+    const std::vector<efz::ColorRGBA>* cpal = (col.edit_mode && !col.custom_pal.empty())
+        ? &col.custom_pal : nullptr;
+    return load_ui_dat(ren, full, true, true, 0, 120, 140, true, col.slot, cpal);
 }
 
 InputState poll_pad_input(SDL_GameController* pad, bool prev_btns[4]) {
@@ -741,7 +776,7 @@ int main(int argc, char* argv[]) {
     bool audio_ok = (Mix_OpenAudio(22050, AUDIO_S16SYS, 2, 1024) == 0);
 
     SDL_Window* win = SDL_CreateWindow(
-        "Eternal Fighter Zero - Switch Native Port v0.3.1",
+        "Eternal Fighter Zero - Switch Native Port v0.3.2",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         1280, 720,
 #ifdef __SWITCH__
@@ -787,11 +822,6 @@ int main(int argc, char* argv[]) {
     SDL_Texture* tex_csel_ob = load_ui_dat(
         ren, efz::resolve_path_ci(data_root, "SYSTEM/chr_sel_ob.dat"), true, true, 255, 0, 255, false);
 
-    SDL_Texture* portraits[24] = {};
-    for (int i = 0; i < 24; ++i) {
-        portraits[i] = load_char_portrait(ren, data_root, kGridRoster[i]);
-    }
-
     std::vector<efz::CharacterEntry> roster = efz::scan_characters(data_root);
 
     int stage_idx = 0;
@@ -799,14 +829,32 @@ int main(int argc, char* argv[]) {
 
     Fighter p1, p2;
     AppState state = tex_title_bg ? AppState::Title : AppState::Battle;
-    GameMode mode = GameMode::VsCpu;
+    GameMode mode = GameMode::Arcade;
+    int title_cursor = 0;
 
-    int title_cursor = 0; // Default to ARCADE (matches PC original)
-
+    // Character Select state (authentic EFZ flow)
+    CharSelStep cs_step = CharSelStep::PickP1Char;
     int cs_p1_slot = 6;  // AYU
     int cs_p2_slot = 12; // misuzu
-    bool cs_p1_locked = false;
-    bool cs_p2_locked = false;
+    ColorChoice p1_col, p2_col;
+    SDL_Texture* p1_portrait_tex = nullptr;
+    SDL_Texture* p2_portrait_tex = nullptr;
+
+    auto refresh_p1_portrait = [&]() {
+        if (p1_portrait_tex) { SDL_DestroyTexture(p1_portrait_tex); p1_portrait_tex = nullptr; }
+        if (p1_col.edit_mode) {
+            load_edit_palette_for_char(data_root, kGridRoster[cs_p1_slot], p1_col.edit_idx, p1_col.custom_pal);
+        }
+        p1_portrait_tex = load_colored_portrait(ren, data_root, kGridRoster[cs_p1_slot], p1_col);
+    };
+
+    auto refresh_p2_portrait = [&]() {
+        if (p2_portrait_tex) { SDL_DestroyTexture(p2_portrait_tex); p2_portrait_tex = nullptr; }
+        if (p2_col.edit_mode) {
+            load_edit_palette_for_char(data_root, kGridRoster[cs_p2_slot], p2_col.edit_idx, p2_col.custom_pal);
+        }
+        p2_portrait_tex = load_colored_portrait(ren, data_root, kGridRoster[cs_p2_slot], p2_col);
+    };
 
     bool running = true;
     bool show_boxes = false;
@@ -831,9 +879,9 @@ int main(int argc, char* argv[]) {
 
         int idx1 = resolve_slot(slot1);
         int idx2 = resolve_slot(slot2);
-        p1.load_character(ren, roster[idx1], idx1, audio_ok);
-        p2.load_character(ren, roster[idx2], idx2, audio_ok);
-        p2.mirror_tint = (idx1 == idx2);
+        p1.load_character(ren, roster[idx1], idx1, audio_ok, p1_col);
+        p2.load_character(ren, roster[idx2], idx2, audio_ok, p2_col);
+        p2.mirror_tint = (idx1 == idx2 && p1_col.slot == p2_col.slot && !p1_col.edit_mode && !p2_col.edit_mode);
         p1.reset_round(210.0f, true);
         p2.reset_round(430.0f, false);
 
@@ -946,8 +994,11 @@ int main(int argc, char* argv[]) {
                     else if (title_cursor == 1) mode = GameMode::VsCpu;
                     else if (title_cursor == 2) mode = GameMode::VsHuman;
                     else mode = GameMode::Practice;
-                    cs_p1_locked = false;
-                    cs_p2_locked = false;
+                    cs_step = CharSelStep::PickP1Char;
+                    p1_col = ColorChoice{};
+                    p2_col = ColorChoice{};
+                    if (p1_portrait_tex) { SDL_DestroyTexture(p1_portrait_tex); p1_portrait_tex = nullptr; }
+                    if (p2_portrait_tex) { SDL_DestroyTexture(p2_portrait_tex); p2_portrait_tex = nullptr; }
                     state = AppState::CharSelect;
                 } else {
                     sounds.play(sounds.se_cancel);
@@ -962,7 +1013,6 @@ int main(int argc, char* argv[]) {
                 SDL_RenderCopy(ren, tex_title_bg, nullptr, &dst);
             }
             if (tex_title_ob) {
-                // Exact PC original bottom-right placement (x=372, y=278+i*26)
                 for (int i = 0; i < 7; ++i) {
                     int row = (i == title_cursor) ? (i + 7) : i;
                     SDL_Rect src{0, row * 14, 120, 14};
@@ -974,103 +1024,213 @@ int main(int argc, char* argv[]) {
             continue;
         }
 
-        // ---------------- STATE: CHARACTER SELECT ----------------
+        // ---------------- STATE: CHARACTER SELECT (AUTHENTIC EFZ FLOW) ----------------
         if (state == AppState::CharSelect) {
-            int* active_slot = (!cs_p1_locked) ? &cs_p1_slot : &cs_p2_slot;
-            int col = (*active_slot) % 3;
-            int row = (*active_slot) / 3;
+            if (cs_step == CharSelStep::PickP1Char || cs_step == CharSelStep::PickP2Char) {
+                int* active_slot = (cs_step == CharSelStep::PickP1Char) ? &cs_p1_slot : &cs_p2_slot;
+                int col = (*active_slot) % 3;
+                int row = (*active_slot) / 3;
 
-            if (menu_left)  { col = (col + 2) % 3; *active_slot = row * 3 + col; sounds.play(sounds.se_move); }
-            if (menu_right) { col = (col + 1) % 3; *active_slot = row * 3 + col; sounds.play(sounds.se_move); }
-            if (menu_up)    { row = (row + 7) % 8; *active_slot = row * 3 + col; sounds.play(sounds.se_move); }
-            if (menu_down)  { row = (row + 1) % 8; *active_slot = row * 3 + col; sounds.play(sounds.se_move); }
+                if (menu_left)  { col = (col + 2) % 3; *active_slot = row * 3 + col; sounds.play(sounds.se_move); }
+                if (menu_right) { col = (col + 1) % 3; *active_slot = row * 3 + col; sounds.play(sounds.se_move); }
+                if (menu_up)    { row = (row + 7) % 8; *active_slot = row * 3 + col; sounds.play(sounds.se_move); }
+                if (menu_down)  { row = (row + 1) % 8; *active_slot = row * 3 + col; sounds.play(sounds.se_move); }
 
-            if (menu_cancel || btn_plus) {
-                sounds.play(sounds.se_cancel);
-                if (cs_p1_locked) {
-                    cs_p1_locked = false;
-                } else {
-                    state = AppState::Title;
+                if (menu_cancel || btn_plus) {
+                    sounds.play(sounds.se_cancel);
+                    if (cs_step == CharSelStep::PickP2Char) {
+                        cs_step = CharSelStep::PickP1Color;
+                    } else {
+                        state = AppState::Title;
+                    }
+                } else if (menu_confirm) {
+                    sounds.play(sounds.se_confirm);
+                    if (cs_step == CharSelStep::PickP1Char) {
+                        if (cs_p1_slot == 22) {
+                            // Random character -> jump straight to next step
+                            p1_col = ColorChoice{};
+                            if (mode == GameMode::Arcade) {
+                                cs_p2_slot = 22;
+                                p2_col = ColorChoice{};
+                                start_battle_from_slots(cs_p1_slot, cs_p2_slot);
+                            } else {
+                                cs_step = CharSelStep::PickP2Char;
+                            }
+                        } else {
+                            p1_col = ColorChoice{};
+                            refresh_p1_portrait();
+                            cs_step = CharSelStep::PickP1Color;
+                        }
+                    } else {
+                        if (cs_p2_slot == 22) {
+                            p2_col = ColorChoice{};
+                            start_battle_from_slots(cs_p1_slot, cs_p2_slot);
+                        } else {
+                            p2_col = ColorChoice{};
+                            refresh_p2_portrait();
+                            cs_step = CharSelStep::PickP2Color;
+                        }
+                    }
                 }
-            } else if (menu_confirm) {
-                sounds.play(sounds.se_confirm);
-                if (!cs_p1_locked) {
-                    cs_p1_locked = true;
-                    if (mode == GameMode::Arcade) {
-                        cs_p2_slot = 22; // Random opponent
+            } else {
+                // PickP1Color or PickP2Color:
+                // Left/Right = alt colors (0..5) or EDIT COLOR .pal (1..6)
+                // Down = enter EDIT COLOR, Up = return to normal 6 colors
+                bool is_p1 = (cs_step == CharSelStep::PickP1Color);
+                ColorChoice& cc = is_p1 ? p1_col : p2_col;
+                auto refresh_fn = [&]() {
+                    if (is_p1) refresh_p1_portrait();
+                    else refresh_p2_portrait();
+                };
+
+                if (menu_left) {
+                    if (cc.edit_mode) cc.edit_idx = (cc.edit_idx + 5) % 6;
+                    else cc.slot = (cc.slot + 5) % 6;
+                    refresh_fn();
+                    sounds.play(sounds.se_move);
+                } else if (menu_right) {
+                    if (cc.edit_mode) cc.edit_idx = (cc.edit_idx + 1) % 6;
+                    else cc.slot = (cc.slot + 1) % 6;
+                    refresh_fn();
+                    sounds.play(sounds.se_move);
+                } else if (menu_down && !cc.edit_mode) {
+                    cc.edit_mode = true;
+                    cc.edit_idx = 0;
+                    refresh_fn();
+                    sounds.play(sounds.se_move);
+                } else if (menu_up && cc.edit_mode) {
+                    cc.edit_mode = false;
+                    refresh_fn();
+                    sounds.play(sounds.se_move);
+                } else if (menu_cancel || btn_plus) {
+                    sounds.play(sounds.se_cancel);
+                    if (is_p1) {
+                        if (p1_portrait_tex) { SDL_DestroyTexture(p1_portrait_tex); p1_portrait_tex = nullptr; }
+                        cs_step = CharSelStep::PickP1Char;
+                    } else {
+                        if (p2_portrait_tex) { SDL_DestroyTexture(p2_portrait_tex); p2_portrait_tex = nullptr; }
+                        cs_step = CharSelStep::PickP2Char;
+                    }
+                } else if (menu_confirm) {
+                    sounds.play(sounds.se_confirm);
+                    if (is_p1) {
+                        if (mode == GameMode::Arcade) {
+                            cs_p2_slot = 22;
+                            p2_col = ColorChoice{};
+                            start_battle_from_slots(cs_p1_slot, cs_p2_slot);
+                        } else {
+                            cs_step = CharSelStep::PickP2Char;
+                        }
+                    } else {
                         start_battle_from_slots(cs_p1_slot, cs_p2_slot);
                     }
-                } else {
-                    cs_p2_locked = true;
-                    start_battle_from_slots(cs_p1_slot, cs_p2_slot);
                 }
             }
 
+            // ---- Render Character Select ----
             SDL_SetRenderDrawColor(ren, 12, 24, 60, 255);
             SDL_RenderClear(ren);
 
-            // Fixed static sunflower & sky background matching PC original (bottom half of 320x480)
+            // Fixed static sunflower & sky background (bottom half of 320x480)
             if (tex_csel_bg) {
                 SDL_Rect src{0, 240, 320, 240};
                 SDL_Rect dst{0, 0, kLogicalW, kLogicalH};
                 SDL_RenderCopy(ren, tex_csel_bg, &src, &dst);
             }
 
-            // Left 1P Portrait (flush left so face stays clear of the center grid)
-            if (portraits[cs_p1_slot]) {
-                SDL_Rect dst{-130, 0, 560, 420};
-                SDL_RenderCopy(ren, portraits[cs_p1_slot], nullptr, &dst);
+            // 1P Portrait (ONLY after 1P confirms character! Flipped horizontally to face center like PC original)
+            bool show_p1_portrait = (cs_step != CharSelStep::PickP1Char) && p1_portrait_tex;
+            if (show_p1_portrait) {
+                SDL_Rect dst{-140, 0, 640, 480};
+                SDL_RenderCopyEx(ren, p1_portrait_tex, nullptr, &dst, 0.0, nullptr, SDL_FLIP_HORIZONTAL);
             }
 
-            // Right 2P Portrait (shown once 1P has locked in, flush right & flipped)
-            if (cs_p1_locked && portraits[cs_p2_slot]) {
-                SDL_Rect dst{210, 0, 560, 420};
-                SDL_RenderCopyEx(ren, portraits[cs_p2_slot], nullptr, &dst, 0.0, nullptr, SDL_FLIP_HORIZONTAL);
+            // 2P Portrait (ONLY after 2P confirms character! Unflipped to face center)
+            bool show_p2_portrait = (cs_step == CharSelStep::PickP2Color) && p2_portrait_tex;
+            if (show_p2_portrait) {
+                SDL_Rect dst{140, 0, 640, 480};
+                SDL_RenderCopy(ren, p2_portrait_tex, nullptr, &dst);
             }
 
-            // Center 3x8 Official Portrait Icon Grid + Cursors + Japanese Nameplates
             if (tex_csel_ob) {
+                // Red "SELECT YOUR CHARACTER" strip on far left while 1P hasn't picked yet
+                if (cs_step == CharSelStep::PickP1Char) {
+                    SDL_Rect strip_src{135, 128, 18, 240};
+                    SDL_Rect strip_dst{0, 0, 36, 480};
+                    SDL_RenderCopy(ren, tex_csel_ob, &strip_src, &strip_dst);
+                }
+                // Blue "SELECT YOUR CHARACTER" strip on far right while 2P hasn't picked yet
+                if (cs_step == CharSelStep::PickP2Char) {
+                    SDL_Rect strip_src{167, 128, 18, 240};
+                    SDL_Rect strip_dst{kLogicalW - 36, 0, 36, 480};
+                    SDL_RenderCopy(ren, tex_csel_ob, &strip_src, &strip_dst);
+                }
+
+                // Center 3x8 Official Portrait Icon Grid
                 constexpr int grid_x = 192;
                 constexpr int grid_y = 26;
                 SDL_Rect grid_src{0, 10, 128, 208};
                 SDL_Rect grid_dst{grid_x, grid_y, 256, 416};
                 SDL_RenderCopy(ren, tex_csel_ob, &grid_src, &grid_dst);
 
-                // Calibrated parallelogram cursors aligned to 3x8 slanted boxes
+                // Pixel-exact staggered parallelogram cursor (even rows shifted +12px right!)
                 auto draw_cursor = [&](int slot, int cur_y_src) {
                     int c = slot % 3;
                     int r = slot / 3;
+                    int row_shift = (r % 2 == 0) ? 12 : 0;
                     SDL_Rect csrc{129, cur_y_src, 66, 26};
                     SDL_Rect cdst{
-                        grid_x + c * 85 - 14,
+                        grid_x + row_shift + c * 80 - 16,
                         grid_y + r * 52 - 1,
                         132, 52
                     };
                     SDL_RenderCopy(ren, tex_csel_ob, &csrc, &cdst);
                 };
 
-                if (cs_p1_locked && cs_p1_slot == cs_p2_slot) {
+                bool show_p2_cur = (cs_step == CharSelStep::PickP2Char || cs_step == CharSelStep::PickP2Color);
+                if (show_p2_cur && cs_p1_slot == cs_p2_slot) {
                     draw_cursor(cs_p1_slot, 62);
                 } else {
                     draw_cursor(cs_p1_slot, 0);
-                    if (cs_p1_locked) draw_cursor(cs_p2_slot, 32);
+                    if (show_p2_cur) draw_cursor(cs_p2_slot, 32);
                 }
 
-                // Official 1P Japanese Nameplate (bottom-left)
-                int p1_plate = kNameplateRow[cs_p1_slot];
-                if (p1_plate >= 0) {
-                    SDL_Rect nsrc{0, 256 + p1_plate * 32, 122, 32};
-                    SDL_Rect ndst{0, 412, 244, 64};
-                    SDL_RenderCopy(ren, tex_csel_ob, &nsrc, &ndst);
+                // 1P Wing Base + Japanese Nameplate + EDIT COLOR badge (shown after 1P confirms char)
+                if (cs_step != CharSelStep::PickP1Char) {
+                    // Big white wing emblem behind 1P nameplate
+                    SDL_Rect wsrc{192, 0, 128, 110};
+                    SDL_Rect wdst{0, 276, 256, 204};
+                    SDL_RenderCopy(ren, tex_csel_ob, &wsrc, &wdst);
+
+                    int p1_plate = kNameplateRow[cs_p1_slot];
+                    if (p1_plate >= 0) {
+                        SDL_Rect nsrc{0, 256 + p1_plate * 32, 122, 32};
+                        SDL_Rect ndst{0, 412, 244, 64};
+                        SDL_RenderCopy(ren, tex_csel_ob, &nsrc, &ndst);
+                    }
+                    if (p1_col.edit_mode) {
+                        SDL_Rect esrc{0, 215, 126, 40};
+                        SDL_Rect edst{0, 16, 232, 64};
+                        SDL_RenderCopy(ren, tex_csel_ob, &esrc, &edst);
+                    }
                 }
 
-                // Official 2P Japanese Nameplate (bottom-right, once selecting 2P)
-                if (cs_p1_locked) {
+                // 2P Wing Base + Japanese Nameplate + EDIT COLOR badge (shown after 2P confirms char)
+                if (cs_step == CharSelStep::PickP2Color) {
+                    SDL_Rect wsrc{192, 124, 128, 110};
+                    SDL_Rect wdst{kLogicalW - 256, 276, 256, 204};
+                    SDL_RenderCopy(ren, tex_csel_ob, &wsrc, &wdst);
+
                     int p2_plate = kNameplateRow[cs_p2_slot];
                     if (p2_plate >= 0) {
                         SDL_Rect nsrc{198, 256 + p2_plate * 32, 122, 32};
                         SDL_Rect ndst{kLogicalW - 244, 412, 244, 64};
                         SDL_RenderCopy(ren, tex_csel_ob, &nsrc, &ndst);
+                    }
+                    if (p2_col.edit_mode) {
+                        SDL_Rect esrc{0, 215, 126, 40};
+                        SDL_Rect edst{kLogicalW - 232, 16, 232, 64};
+                        SDL_RenderCopy(ren, tex_csel_ob, &esrc, &edst);
                     }
                 }
             }
@@ -1082,8 +1242,9 @@ int main(int argc, char* argv[]) {
         // ---------------- STATE: BATTLE ----------------
         if (btn_plus) {
             sounds.play(sounds.se_cancel);
-            cs_p1_locked = false;
-            cs_p2_locked = false;
+            cs_step = CharSelStep::PickP1Char;
+            if (p1_portrait_tex) { SDL_DestroyTexture(p1_portrait_tex); p1_portrait_tex = nullptr; }
+            if (p2_portrait_tex) { SDL_DestroyTexture(p2_portrait_tex); p2_portrait_tex = nullptr; }
             state = AppState::CharSelect;
             continue;
         }
@@ -1093,13 +1254,15 @@ int main(int argc, char* argv[]) {
         if (!roster.empty()) {
             if (cur_zl && !prev_zl) {
                 int next1 = (p1.char_index + 1) % static_cast<int>(roster.size());
-                p1.load_character(ren, roster[next1], next1, audio_ok);
+                ColorChoice def_c;
+                p1.load_character(ren, roster[next1], next1, audio_ok, def_c);
                 p1.reset_round(210.0f, true);
                 p2.mirror_tint = (p1.char_index == p2.char_index);
             }
             if (cur_zr && !prev_zr) {
                 int next2 = (p2.char_index + 1) % static_cast<int>(roster.size());
-                p2.load_character(ren, roster[next2], next2, audio_ok);
+                ColorChoice def_c;
+                p2.load_character(ren, roster[next2], next2, audio_ok, def_c);
                 p2.reset_round(430.0f, false);
                 p2.mirror_tint = (p1.char_index == p2.char_index);
             }
@@ -1152,9 +1315,8 @@ int main(int argc, char* argv[]) {
         SDL_RenderPresent(ren);
     }
 
-    for (int i = 0; i < 24; ++i) {
-        if (portraits[i]) SDL_DestroyTexture(portraits[i]);
-    }
+    if (p1_portrait_tex) SDL_DestroyTexture(p1_portrait_tex);
+    if (p2_portrait_tex) SDL_DestroyTexture(p2_portrait_tex);
     if (tex_title_bg) SDL_DestroyTexture(tex_title_bg);
     if (tex_title_ob) SDL_DestroyTexture(tex_title_ob);
     if (tex_csel_bg) SDL_DestroyTexture(tex_csel_bg);

@@ -77,11 +77,19 @@ std::string resolve_path_ci(const std::string& base_dir, const std::string& rel_
 // Scan data_root for all valid character directories containing both .dat and .pat.
 std::vector<CharacterEntry> scan_characters(const std::string& data_root);
 
-// Load uncompressed stage/UI .dat (bottom-up BMP scanline order).
-bool load_raw_dat(const std::string& path, RawImage& out, bool flip_y = true, bool transparent_zero = false);
+// Load an EFZ EDIT COLOR .pal file (1 byte count=40 + 40*3 BGR bytes).
+bool load_pal_file(const std::string& path, std::vector<ColorRGBA>& out_pal);
 
-// Load RLE-compressed character sprite .dat (top-down scanline order).
-bool load_sprite_dat(const std::string& path, SpritePack& out);
+// Load uncompressed stage/UI/portrait .dat (bottom-up BMP scanline order).
+// color_slot (0..5) selects one of the 6 built-in 40-color character palettes;
+// custom_pal (if non-empty, 40 entries) overrides indices 0..39 for EDIT COLOR.
+bool load_raw_dat(const std::string& path, RawImage& out, bool flip_y = true,
+                  bool transparent_zero = false, int color_slot = 0,
+                  const std::vector<ColorRGBA>* custom_pal = nullptr);
+
+// Load RLE-compressed character sprite .dat (top-down scanline order) with alt/edit palette support.
+bool load_sprite_dat(const std::string& path, SpritePack& out, int color_slot = 0,
+                     const std::vector<ColorRGBA>* custom_pal = nullptr);
 
 // Load animation + hitbox/hurtbox .pat.
 bool load_pat(const std::string& path, PatFile& out);
