@@ -537,6 +537,101 @@ struct EffectSystem {
     }
 };
 
+struct SubEntity {
+    int32_t pat_idx = -1;
+    int32_t frame_idx = 0;
+    int32_t frame_timer = 0;
+    float x = 0.0f;
+    float y = 0.0f;
+    float vx = 0.0f;
+    float vy = 0.0f;
+    float gravity = 0.0f;
+    bool facing_right = true;
+    bool has_hit = false;
+    int hits_left = 1;
+    int hit_cooldown = 0;
+    int life = 90;
+    int bonus_damage = 35;
+    bool loop_anim = false;
+    bool visual_only = false;
+};
+
+struct StageAnimLayer {
+    efz::PatFile pat;
+    std::vector<SDL_Texture*> frames_tex;
+    std::vector<int32_t> cur_frame;
+    std::vector<int32_t> cur_timer;
+
+    void destroy() {
+        for (SDL_Texture* t : frames_tex) if (t) SDL_DestroyTexture(t);
+        frames_tex.clear();
+        pat.patterns.clear();
+        cur_frame.clear();
+        cur_timer.clear();
+    }
+
+    void load(SDL_Renderer* ren, const std::string& data_root, int stage_idx) {
+        destroy();
+        char pat_rel[64];
+        std::snprintf(pat_rel, sizeof(pat_rel), "SYSTEM/BG/bg%02d/bg%02d.pat", stage_idx, stage_idx);
+        std::string pat_full = efz::resolve_path_ci(data_root, pat_rel);
+        if (!efz::load_pat(pat_full, pat) || pat.patterns.empty()) {
+            pat.patterns.clear();
+            return;
+        }
+        int max_img = -1;
+        for (const auto& p : pat.patterns) {
+            for (const auto& f : p.frames) {
+                if (f.image_index > max_img) max_img = f.image_index;
+            }
+        }
+        if (max_img < 0 || max_img > 128) { pat.patterns.clear(); return; }
+        frames_tex.assign(static_cast<size_t>(max_img + 1), nullptr);
+        for (int i = 0; i <= max_img; ++i) {
+            char irel[64];
+            std::snprintf(irel, sizeof(irel), "SYSTEM/BG/bg%02d/%03d.dat", stage_idx, i);
+            std::string ifull = efz::resolve_path_ci(data_root, irel);
+            frames_tex[static_cast<size_t>(i)] = load_ui_dat(ren, ifull, true, true, 0, 0, 0, true);
+        }
+        cur_frame.assign(pat.patterns.size(), 0);
+        cur_timer.assign(pat.patterns.size(), 0);
+    }
+
+    void update() {
+        for (size_t i = 0; i < pat.patterns.size(); ++i) {
+            const auto& anim = pat.patterns[i];
+            if (anim.frames.empty()) continue;
+            int32_t dur = std::max<int32_t>(1, anim.frames[static_cast<size_t>(cur_frame[i])].duration);
+            if (dur >= 9000) continue; // static overlay layer
+            cur_timer[i]++;
+            if (cur_timer[i] >= dur) {
+                cur_timer[i] = 0;
+                cur_frame[i] = (cur_frame[i] + 1) % static_cast<int32_t>(anim.frames.size());
+            }
+        }
+    }
+
+    void render(SDL_Renderer* ren, float cam_x, float cam_y) const {
+        for (size_t i = 0; i < pat.patterns.size(); ++i) {
+            const auto& anim = pat.patterns[i];
+            if (anim.frames.empty()) continue;
+            const auto& f = anim.frames[static_cast<size_t>(cur_frame[i])];
+            if (f.image_index < 0 || static_cast<size_t>(f.image_index) >= frames_tex.size()) continue;
+            SDL_Texture* tex = frames_tex[static_cast<size_t>(f.image_index)];
+            if (!tex) continue;
+            int w = 0, h = 0;
+            SDL_QueryTexture(tex, nullptr, nullptr, &w, &h);
+            // Animated stage layer coords live in 640x480 stage space at (-origin_x, -origin_y)
+            int stage_x = -f.origin_x;
+            int stage_y = -f.origin_y;
+            int sx = static_cast<int>((static_cast<float>(stage_x) - cam_x) * 2.0f);
+            int sy = static_cast<int>((static_cast<float>(stage_y) - cam_y) * 2.0f);
+            SDL_Rect dst{sx, sy, w * kScale, h * kScale};
+            SDL_RenderCopy(ren, tex, nullptr, &dst);
+        }
+    }
+};
+
 struct Fighter {
     std::string char_name;
     int char_index = 0;
@@ -588,18 +683,34 @@ struct Fighter {
     bool prev_fwd = false;
     bool prev_back = false;
 
-    // Auto-discovered character-specific special & super pattern IDs
-    int32_t sp_qcf_id = 230;
-    int32_t sp_qcb_id = 231;
-    int32_t sp_dp_id  = 232;
-    int32_t super_id  = 259;
+    // Auto-discovered real EFZ Specials (250..299), Supers (300..370) & Character Effects/Projectiles (400..499)
+    int32_t sp_qcf_id = 250;
+    int32_t sp_qcb_id = 253;
+    int32_t sp_dp_id  = 256;
+    int32_t sp_dd_id  = 259;
+    int32_t super_id  = 300;
+    int32_t proj1_pat_idx = -1;   // primary projectile / wave (pat >= 400)
+    int32_t proj2_pat_idx = -1;   // secondary projectile / aura (pat >= 400)
+    int32_t super_fx_idx  = -1;   // super multi-hit effect (pat >= 400)
+    int32_t atk_fx_idx    = -1;   // heavy/special visual effect (pat >= 400)
+    bool pending_proj_spawn = false;
+    int pending_proj_kind = 0;    // 1=QCF proj, 2=QCB proj, 3=DP burst, 4=DD trap, 5=Super barrage, 6=Heavy FX
+    int pending_proj_delay = 0;
+
+    std::vector<SubEntity> sub_entities;
 
     int ai_timer = 0;
     int ai_action = 0;
 
-    // Misuzu's crow companion (Sora, authentic idle pat 400!)
-    bool has_crow = false;
+    // Character-specific persistent companion / aura:
+    // mode 1 = Misuzu's Sora crow (flying pat 400 + swoop pat 409)
+    // mode 2 = Minagi's Michiru (ground follower pat 400)
+    // mode 3 = Nagamori's floating Red Musical Note aura (pat 400/401/402)
+    // mode 4 = Shiori's snow/crystal aura (pat 400)
+    int companion_mode = 0;
     int32_t crow_pat_idx = -1;
+    int32_t crow_dive_idx = -1;
+    bool crow_diving = false;
     int32_t crow_frame_idx = 0;
     int32_t crow_timer = 0;
     float crow_x = 0.0f;
@@ -625,31 +736,75 @@ struct Fighter {
     }
 
     void discover_special_patterns() {
-        std::vector<std::pair<int32_t, int>> cands; // (id, max_dmg)
-        for (const auto& p : pat.patterns) {
-            if (p.id >= 230 && p.id <= 320) {
-                int md = 0;
-                for (const auto& f : p.frames) {
-                    if (!f.hitboxes.empty() && f.damage > md) md = f.damage;
-                }
-                if (md > 0) cands.push_back({p.id, md});
+        std::vector<int32_t> sp_250;   // real Specials (250..299)
+        std::vector<int32_t> sp_300;   // real Supers / Final Memories (300..370)
+        std::vector<int32_t> sub_dmg;  // 400..499 with active hitboxes
+        std::vector<int32_t> sub_vis;  // 400..499 visual / effect animations
+
+        for (size_t i = 0; i < pat.patterns.size(); ++i) {
+            const auto& p = pat.patterns[i];
+            if (p.frames.size() < 2) continue;
+            bool has_hb = false;
+            for (const auto& f : p.frames) {
+                if (!f.hitboxes.empty() && f.damage > 0) { has_hb = true; break; }
+            }
+            if (p.id >= 250 && p.id <= 299) {
+                sp_250.push_back(p.id);
+            } else if (p.id >= 300 && p.id <= 370) {
+                sp_300.push_back(p.id);
+            } else if (p.id >= 400 && p.id <= 490) {
+                if (has_hb) sub_dmg.push_back(static_cast<int32_t>(i));
+                else if (p.frames.size() >= 4) sub_vis.push_back(static_cast<int32_t>(i));
             }
         }
-        if (cands.empty()) {
-            sp_qcf_id = 202; sp_qcb_id = 203; sp_dp_id = 201; super_id = 203;
-            return;
+
+        auto pick_sp = [&](size_t idx, int32_t fallback) -> int32_t {
+            if (sp_250.empty()) return fallback;
+            return sp_250[std::min(idx, sp_250.size() - 1)];
+        };
+        // In EFZ, specials typically come in L/M/H triplets (250/251/252, 253/254/255, 256/257/258, 259+)
+        sp_qcf_id = pick_sp(0, 230);
+        sp_qcb_id = pick_sp(3, pick_sp(1, 231));
+        sp_dp_id  = pick_sp(6, pick_sp(2, 232));
+        sp_dd_id  = pick_sp(9, pick_sp(3, sp_qcb_id));
+        super_id  = !sp_300.empty() ? sp_300[0] : pick_sp(sp_250.size() > 0 ? sp_250.size() - 1 : 0, 232);
+
+        // Bind real character-owned 400+ projectiles & visual effects!
+        proj1_pat_idx = !sub_dmg.empty() ? sub_dmg[0] : (!sub_vis.empty() ? sub_vis[0] : -1);
+        proj2_pat_idx = (sub_dmg.size() > 1) ? sub_dmg[1] : (!sub_vis.empty() ? sub_vis[0] : proj1_pat_idx);
+        super_fx_idx  = !sub_dmg.empty() ? sub_dmg.back() : (!sub_vis.empty() ? sub_vis.back() : -1);
+        atk_fx_idx    = !sub_vis.empty() ? sub_vis[0] : proj1_pat_idx;
+
+        // Character-specific signature effect overrides (verified from all24_pat400.png!)
+        std::string low = to_lower_str(char_name);
+        if (low == "nagamori") {
+            int32_t p400 = find_pattern_index(400); // Glowing red musical note!
+            int32_t p405 = find_pattern_index(405); // Damaging musical wave!
+            if (p400 >= 0) atk_fx_idx = p400;
+            if (p405 >= 0) proj1_pat_idx = p405;
+        } else if (low == "misuzu") {
+            int32_t p415 = find_pattern_index(415); // Feather/star projectile
+            if (p415 >= 0) proj2_pat_idx = p415;
         }
-        sp_qcf_id = cands[0].first;
-        sp_qcb_id = (cands.size() > 1) ? cands[1].first : cands[0].first;
-        sp_dp_id  = (cands.size() > 2) ? cands[2].first : sp_qcb_id;
-        // Pick highest-damage or later special (>= 250) as Super
-        int32_t best_sup = cands.back().first;
-        int best_dmg = -1;
-        for (const auto& kv : cands) {
-            int score = kv.second + (kv.first >= 250 ? 25 : 0);
-            if (score >= best_dmg) { best_dmg = score; best_sup = kv.first; }
-        }
-        super_id = best_sup;
+    }
+
+    void spawn_sub_entity(int32_t p_idx, float sx, float sy, float svx, float svy,
+                          int hits, int life_frames, int dmg_val, bool vis_only = false, bool loop = false) {
+        if (p_idx < 0 || static_cast<size_t>(p_idx) >= pat.patterns.size()) return;
+        if (sub_entities.size() >= 10) sub_entities.erase(sub_entities.begin());
+        SubEntity e;
+        e.pat_idx = p_idx;
+        e.x = sx;
+        e.y = sy;
+        e.vx = svx;
+        e.vy = svy;
+        e.facing_right = facing_right;
+        e.hits_left = hits;
+        e.life = life_frames;
+        e.bonus_damage = dmg_val;
+        e.visual_only = vis_only;
+        e.loop_anim = loop;
+        sub_entities.push_back(e);
     }
 
     bool load_character(SDL_Renderer* ren, const efz::CharacterEntry& entry, int idx, int slot_in_grid,
@@ -692,18 +847,27 @@ struct Fighter {
         stun_frames = 0;
         power = 0;
 
-        // Authentic Misuzu flying crow companion (Sora: pat 400 is the true 6-frame hovering idle!)
-        has_crow = false;
+        // Character-specific persistent companions & signature auras (verified from EFZ.zip pat 400!)
+        companion_mode = 0;
         crow_pat_idx = -1;
-        if (to_lower_str(entry.name) == "misuzu") {
-            crow_pat_idx = find_pattern_index(400);
-            if (crow_pat_idx >= 0) {
-                has_crow = true;
-                crow_frame_idx = 0;
-                crow_timer = 0;
-                crow_tick = 0;
-            }
+        crow_dive_idx = -1;
+        crow_diving = false;
+        sub_entities.clear();
+        std::string low_name = to_lower_str(entry.name);
+        if (low_name == "misuzu") {
+            crow_pat_idx = find_pattern_index(400);  // Sora 6-frame smooth wingbeat
+            crow_dive_idx = find_pattern_index(409); // Sora dive attack!
+            if (crow_pat_idx >= 0) companion_mode = 1;
+        } else if (low_name == "minagi") {
+            crow_pat_idx = find_pattern_index(400);  // Michiru companion!
+            if (crow_pat_idx >= 0) companion_mode = 2;
+        } else if (low_name == "nagamori") {
+            crow_pat_idx = find_pattern_index(400);  // Glowing Red Musical Note aura!
+            if (crow_pat_idx >= 0) companion_mode = 3;
         }
+        crow_frame_idx = 0;
+        crow_timer = 0;
+        crow_tick = 0;
         return true;
     }
 
@@ -734,8 +898,11 @@ struct Fighter {
         last_tap_age = 99;
         prev_fwd = false;
         prev_back = false;
+        sub_entities.clear();
+        pending_proj_spawn = false;
+        crow_diving = false;
         crow_x = start_x + (face_r ? -56.0f : 56.0f);
-        crow_y = static_cast<float>(kGroundY) - 134.0f;
+        crow_y = (companion_mode == 2) ? static_cast<float>(kGroundY) : (static_cast<float>(kGroundY) - 134.0f);
         crow_frame_idx = 0;
         crow_timer = 0;
         crow_tick = 0;
@@ -951,40 +1118,57 @@ struct Fighter {
         auto try_launch_attack = [&](bool is_cancel) -> bool {
             if (!any_atk) return false;
 
-            // Check Super Move (power >= 1000): R + C/D, or 236 + D/sp
-            static constexpr int kQCF[3] = {2, 3, 6};
-            static constexpr int kQCB[3] = {2, 1, 4};
-            static constexpr int kDP[3]  = {6, 2, 3};
-            bool m_qcf = match_motion(kQCF, 3);
-            bool m_qcb = match_motion(kQCB, 3);
-            bool m_dp  = match_motion(kDP, 3);
+            // Full EFZ command motion recognition: 236 (QCF), 214 (QCB), 623 (DP), 22 (DD), 236236 (Super)
+            static constexpr int kQCF[3]   = {2, 3, 6};
+            static constexpr int kQCB[3]   = {2, 1, 4};
+            static constexpr int kDP[3]    = {6, 2, 3};
+            static constexpr int kDD[3]    = {2, 5, 2};
+            static constexpr int kDQCF[5]  = {2, 3, 6, 2, 6};
+            bool m_qcf  = match_motion(kQCF, 3);
+            bool m_qcb  = match_motion(kQCB, 3);
+            bool m_dp   = match_motion(kDP, 3);
+            bool m_dd   = match_motion(kDD, 3);
+            bool m_dqcf = match_motion(kDQCF, 5);
 
             int wanted_tier = 0;
             int32_t atk_id = 200;
             size_t voice_slot = 0;
             float launch_vx = 0.0f;
+            int spawn_kind = 0;
 
             if (grounded && power >= 1000 &&
-                ((in.btn_sp && (in.btn_c || in.btn_d)) || (m_qcf && in.btn_d))) {
+                (m_dqcf || (in.btn_sp && (in.btn_c || in.btn_d)) || (m_qcf && in.btn_d))) {
                 wanted_tier = 5;
                 atk_id = super_id;
                 voice_slot = 4;
-                launch_vx = facing_right ? 4.5f : -4.5f;
+                launch_vx = facing_right ? 3.5f : -3.5f;
+                spawn_kind = 5; // Multi-hit Super projectile/barrage!
             } else if (grounded && (m_dp || (in.btn_sp && in.up))) {
                 wanted_tier = 4;
                 atk_id = sp_dp_id;
                 voice_slot = 3;
-                launch_vx = facing_right ? 3.2f : -3.2f;
-            } else if (grounded && (m_qcf || (in.btn_sp && cur_fwd) || in.btn_sp)) {
+                launch_vx = facing_right ? 3.4f : -3.4f;
+                vy = -7.8f;
+                grounded = false;
+                spawn_kind = 3;
+            } else if (grounded && (m_dd || (in.btn_sp && in.down))) {
                 wanted_tier = 4;
-                atk_id = sp_qcf_id;
+                atk_id = sp_dd_id;
                 voice_slot = 3;
-                launch_vx = facing_right ? 4.0f : -4.0f;
+                launch_vx = 0.0f;
+                spawn_kind = 4;
             } else if (grounded && (m_qcb || (in.btn_sp && cur_back))) {
                 wanted_tier = 4;
                 atk_id = sp_qcb_id;
                 voice_slot = 3;
-                launch_vx = facing_right ? 2.5f : -2.5f;
+                launch_vx = facing_right ? 2.2f : -2.2f;
+                spawn_kind = 2;
+            } else if (grounded && (m_qcf || (in.btn_sp && cur_fwd) || in.btn_sp)) {
+                wanted_tier = 4;
+                atk_id = sp_qcf_id;
+                voice_slot = 3;
+                launch_vx = facing_right ? 2.4f : -2.4f;
+                spawn_kind = 1;
             } else if (!grounded) {
                 // Air normals: j.A (206), j.B (207), j.C (208)
                 if (in.btn_a) { wanted_tier = 1; atk_id = 206; voice_slot = 0; }
@@ -1017,6 +1201,14 @@ struct Fighter {
                 sounds.play(sounds.se_swing);
             }
 
+            if (spawn_kind == 0 && wanted_tier == 3 && atk_fx_idx >= 0) {
+                spawn_kind = 6; // Heavy attack signature character effect (e.g. Nagamori red music note!)
+            }
+            if (spawn_kind > 0) {
+                pending_proj_spawn = true;
+                pending_proj_kind = spawn_kind;
+                pending_proj_delay = (spawn_kind == 5) ? 6 : 5;
+            }
             if (grounded) vx = launch_vx;
             dash_frames = 0;
             move_tier = wanted_tier;
@@ -1138,11 +1330,95 @@ struct Fighter {
         if (x < kStageMargin) x = kStageMargin;
         if (x > kStageWorldW - kStageMargin) x = kStageWorldW - kStageMargin;
 
-        // Authentic Misuzu crow companion (Sora: pat 400 smooth 6-frame wingbeat behind head)
-        if (has_crow && crow_pat_idx >= 0) {
+        // Execute delayed character projectile / effect spawns (pat >= 400)
+        if (pending_proj_spawn) {
+            pending_proj_delay--;
+            if (pending_proj_delay <= 0) {
+                pending_proj_spawn = false;
+                float dir = facing_right ? 1.0f : -1.0f;
+                if (pending_proj_kind == 1) {
+                    // QCF Special Projectile (flies across stage with real hitbox!)
+                    if (companion_mode == 1 && crow_dive_idx >= 0) {
+                        // Misuzu sends Sora diving forward!
+                        spawn_sub_entity(crow_dive_idx, crow_x, crow_y, dir * 8.2f, 1.2f, 2, 55, 45, false, false);
+                        crow_diving = true;
+                    } else if (proj1_pat_idx >= 0) {
+                        spawn_sub_entity(proj1_pat_idx, x + dir * 56.0f, y - 82.0f, dir * 6.8f, 0.0f, 1, 75, 45, false, true);
+                    }
+                } else if (pending_proj_kind == 2 && proj2_pat_idx >= 0) {
+                    // QCB Secondary Projectile / Slash Wave
+                    spawn_sub_entity(proj2_pat_idx, x + dir * 48.0f, y - 76.0f, dir * 5.2f, 0.0f, 2, 65, 40, false, false);
+                } else if (pending_proj_kind == 3 && atk_fx_idx >= 0) {
+                    // DP Rising Burst Effect
+                    spawn_sub_entity(atk_fx_idx, x + dir * 32.0f, y - 96.0f, dir * 1.5f, -2.5f, 1, 32, 35, false, false);
+                } else if (pending_proj_kind == 4 && proj2_pat_idx >= 0) {
+                    // DD Ground Trap / Pillar
+                    spawn_sub_entity(proj2_pat_idx, x + dir * 95.0f, static_cast<float>(kGroundY) - 48.0f, 0.0f, 0.0f, 2, 75, 45, false, false);
+                } else if (pending_proj_kind == 5) {
+                    // Super Move Multi-Hit Barrage!
+                    int32_t sp_fx = (super_fx_idx >= 0) ? super_fx_idx : proj1_pat_idx;
+                    if (sp_fx >= 0) {
+                        spawn_sub_entity(sp_fx, x + dir * 64.0f, y - 86.0f, dir * 8.0f, 0.0f, 4, 85, 55, false, true);
+                        if (atk_fx_idx >= 0 && atk_fx_idx != sp_fx) {
+                            spawn_sub_entity(atk_fx_idx, x + dir * 30.0f, y - 90.0f, dir * 2.0f, -0.8f, 1, 45, 30, true, false);
+                        }
+                    }
+                } else if (pending_proj_kind == 6 && atk_fx_idx >= 0) {
+                    // Heavy attack signature character visual aura/effect (e.g. Nagamori red music note!)
+                    spawn_sub_entity(atk_fx_idx, x + dir * 44.0f, y - 84.0f, dir * 1.8f, -0.5f, 0, 26, 0, true, false);
+                }
+            }
+        }
+
+        // Update active character SubEntities (projectiles / musical notes / waves)
+        for (size_t i = 0; i < sub_entities.size(); ) {
+            auto& e = sub_entities[i];
+            e.x += e.vx;
+            e.y += e.vy;
+            e.vy += e.gravity;
+            e.life--;
+            if (e.hit_cooldown > 0) e.hit_cooldown--;
+            bool dead = (e.life <= 0) || (e.x < 0.0f) || (e.x > kStageWorldW);
+            if (!dead && e.pat_idx >= 0 && static_cast<size_t>(e.pat_idx) < pat.patterns.size()) {
+                const auto& eanim = pat.patterns[static_cast<size_t>(e.pat_idx)];
+                if (!eanim.frames.empty()) {
+                    int32_t edur = std::max<int32_t>(1, eanim.frames[static_cast<size_t>(e.frame_idx)].duration);
+                    e.frame_timer++;
+                    if (e.frame_timer >= edur) {
+                        e.frame_timer = 0;
+                        e.frame_idx++;
+                        if (e.frame_idx >= static_cast<int32_t>(eanim.frames.size())) {
+                            if (e.loop_anim) e.frame_idx = 0;
+                            else dead = true;
+                        }
+                    }
+                }
+            }
+            if (dead) {
+                if (e.pat_idx == crow_dive_idx) crow_diving = false;
+                sub_entities.erase(sub_entities.begin() + static_cast<std::ptrdiff_t>(i));
+            } else {
+                ++i;
+            }
+        }
+
+        // Update persistent character companions & signature auras (Misuzu crow, Minagi Michiru, Nagamori red note!)
+        if (companion_mode > 0 && crow_pat_idx >= 0) {
             crow_tick++;
             float target_cx = x + (facing_right ? -56.0f : 56.0f);
-            float target_cy = y - 134.0f + std::sin(static_cast<float>(crow_tick) * 0.055f) * 5.0f;
+            float target_cy = y - 134.0f;
+            if (companion_mode == 1) {
+                // Misuzu's Sora crow: gentle hover behind head
+                target_cy = y - 134.0f + std::sin(static_cast<float>(crow_tick) * 0.055f) * 5.0f;
+            } else if (companion_mode == 2) {
+                // Minagi's Michiru: follows behind on the ground!
+                target_cx = x + (facing_right ? -76.0f : 76.0f);
+                target_cy = static_cast<float>(kGroundY);
+            } else if (companion_mode == 3) {
+                // Nagamori's glowing Red Musical Note: gently orbits behind shoulder!
+                target_cx = x + (facing_right ? -44.0f : 44.0f) + std::cos(static_cast<float>(crow_tick) * 0.06f) * 12.0f;
+                target_cy = y - 122.0f + std::sin(static_cast<float>(crow_tick) * 0.08f) * 10.0f;
+            }
             crow_x += (target_cx - crow_x) * 0.075f;
             crow_y += (target_cy - crow_y) * 0.075f;
             const auto& canim = pat.patterns[static_cast<size_t>(crow_pat_idx)];
@@ -1200,7 +1476,7 @@ struct Fighter {
 
     void render(SDL_Renderer* ren, bool show_boxes, int cam_x_px, int cam_y_px) const {
         // Render Misuzu's crow (Sora) using exact frame origin_x / origin_y (zero wing-flap jitter!)
-        if (has_crow && crow_pat_idx >= 0) {
+        if (companion_mode > 0 && crow_pat_idx >= 0 && !crow_diving) {
             const auto& canim = pat.patterns[static_cast<size_t>(crow_pat_idx)];
             if (!canim.frames.empty()) {
                 const auto& cf = canim.frames[static_cast<size_t>(crow_frame_idx)];
@@ -1277,6 +1553,28 @@ struct Fighter {
             draw_box(f->pushbox, 255, 220, 40);
             for (const auto& hb : f->hurtboxes) draw_box(hb, 60, 220, 100);
             for (const auto& ab : f->hitboxes) draw_box(ab, 240, 60, 60);
+        }
+
+        // Render character's active projectiles & signature effects (pat >= 400)
+        for (const auto& e : sub_entities) {
+            if (e.pat_idx < 0 || static_cast<size_t>(e.pat_idx) >= pat.patterns.size()) continue;
+            const auto& eanim = pat.patterns[static_cast<size_t>(e.pat_idx)];
+            if (eanim.frames.empty()) continue;
+            const auto& ef = eanim.frames[static_cast<size_t>(e.frame_idx)];
+            if (ef.image_index < 0 || static_cast<size_t>(ef.image_index) >= textures.size()) continue;
+            SDL_Texture* etex = textures[static_cast<size_t>(ef.image_index)];
+            if (!etex) continue;
+            int ew = 0, eh = 0;
+            SDL_QueryTexture(etex, nullptr, nullptr, &ew, &eh);
+            int edx = (e.facing_right
+                ? static_cast<int>(e.x) - ef.origin_x * kScale
+                : static_cast<int>(e.x) - (ew - ef.origin_x) * kScale) - cam_x_px;
+            int edy = static_cast<int>(e.y) - ef.origin_y * kScale - cam_y_px;
+            SDL_Rect edst{edx, edy, ew * kScale, eh * kScale};
+            SDL_SetTextureColorMod(etex, 255, 255, 255);
+            SDL_SetTextureAlphaMod(etex, e.visual_only ? 220 : 255);
+            SDL_RenderCopyEx(ren, etex, nullptr, &edst, 0.0, nullptr, e.facing_right ? SDL_FLIP_NONE : SDL_FLIP_HORIZONTAL);
+            SDL_SetTextureAlphaMod(etex, 255);
         }
     }
 };
@@ -1397,7 +1695,68 @@ void resolve_pushboxes(Fighter& p1, Fighter& p2) {
 
 bool check_attack_hit(Fighter& atk, Fighter& def, const InputState& def_in,
                       const SoundBank& sounds, EffectSystem& fx, int& hitstop, bool infinite_hp) {
-    if (atk.move_has_hit || def.hp <= 0) return false;
+    // Also check attacker's active projectiles / sub-entities (pat >= 400) against defender!
+    bool hit_any = false;
+    int dx2, dy2, dtw2, dth2;
+    def.get_draw_origin(dx2, dy2, dtw2, dth2);
+    const efz::PatFrame* df2 = def.current_frame();
+    if (df2 && !df2->hurtboxes.empty() && def.hp > 0) {
+        for (auto& e : atk.sub_entities) {
+            if (e.visual_only || e.hits_left <= 0 || e.hit_cooldown > 0) continue;
+            if (e.pat_idx < 0 || static_cast<size_t>(e.pat_idx) >= atk.pat.patterns.size()) continue;
+            const auto& eanim = atk.pat.patterns[static_cast<size_t>(e.pat_idx)];
+            if (eanim.frames.empty()) continue;
+            const auto& ef = eanim.frames[static_cast<size_t>(e.frame_idx)];
+            int ew = ef.width, eh = ef.height;
+            if (ef.image_index >= 0 && static_cast<size_t>(ef.image_index) < atk.textures.size() &&
+                atk.textures[static_cast<size_t>(ef.image_index)]) {
+                SDL_QueryTexture(atk.textures[static_cast<size_t>(ef.image_index)], nullptr, nullptr, &ew, &eh);
+            }
+            int edx = e.facing_right
+                ? static_cast<int>(e.x) - ef.origin_x * kScale
+                : static_cast<int>(e.x) - (ew - ef.origin_x) * kScale;
+            int edy = static_cast<int>(e.y) - ef.origin_y * kScale;
+
+            // Use real .pat hitboxes if present, else use central 70% of projectile sprite
+            SDL_Rect p_rc{edx + (ew * kScale) / 6, edy + (eh * kScale) / 6, (ew * kScale * 2) / 3, (eh * kScale * 2) / 3};
+            int p_dmg = e.bonus_damage;
+            if (!ef.hitboxes.empty()) {
+                const auto& hb = ef.hitboxes[0];
+                int bx1 = e.facing_right ? hb.x1 : (ew - hb.x2);
+                int bx2 = e.facing_right ? hb.x2 : (ew - hb.x1);
+                p_rc = SDL_Rect{edx + bx1 * kScale, edy + hb.y1 * kScale, (bx2 - bx1) * kScale, (hb.y2 - hb.y1) * kScale};
+                if (ef.damage > 0) p_dmg = ef.damage;
+            }
+
+            for (const auto& hurt : df2->hurtboxes) {
+                SDL_Rect d_rc = def.to_world_rect(hurt, dx2, dy2, dtw2);
+                if (rects_overlap(p_rc, d_rc)) {
+                    e.hits_left--;
+                    e.hit_cooldown = 8;
+                    if (e.hits_left <= 0) e.life = std::min(e.life, 4);
+                    bool guarded = def.grounded && !def.action_locked && def.is_holding_back(def_in);
+                    int dealt = def.take_hit(p_dmg, guarded, 4, e.x, sounds, infinite_hp);
+                    atk.add_power(guarded ? 55 : 95);
+                    float sx = static_cast<float>((std::max(p_rc.x, d_rc.x) + std::min(p_rc.x + p_rc.w, d_rc.x + d_rc.w)) / 2);
+                    float sy = static_cast<float>((std::max(p_rc.y, d_rc.y) + std::min(p_rc.y + p_rc.h, d_rc.y + d_rc.h)) / 2);
+                    fx.spawn_spark(guarded ? 14 : 0, sx, sy, e.facing_right);
+                    hitstop = guarded ? 3 : 5;
+                    if (!guarded) {
+                        if (def.stun_frames > 0 && atk.combo_display_timer > 0) {
+                            atk.combo_count++; atk.combo_damage += dealt;
+                        } else {
+                            atk.combo_count = 1; atk.combo_damage = dealt;
+                        }
+                        atk.combo_display_timer = 75;
+                    }
+                    hit_any = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (atk.move_has_hit || def.hp <= 0) return hit_any;
     const efz::PatFrame* af = atk.current_frame();
     const efz::PatFrame* df = def.current_frame();
     if (!af || !df || af->hitboxes.empty() || df->hurtboxes.empty()) return false;
@@ -1685,7 +2044,7 @@ int main(int argc, char* argv[]) {
     bool audio_ok = (Mix_OpenAudio(22050, AUDIO_S16SYS, 2, 1024) == 0);
 
     SDL_Window* win = SDL_CreateWindow(
-        "Eternal Fighter Zero - Switch Native Port v0.5",
+        "Eternal Fighter Zero - Switch Native Port v0.6",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         1280, 720,
 #ifdef __SWITCH__
@@ -1750,6 +2109,8 @@ int main(int argc, char* argv[]) {
 
     int stage_idx = 0;
     SDL_Texture* bg_tex = load_stage_bg(ren, data_root, stage_idx);
+    StageAnimLayer stage_anim;
+    stage_anim.load(ren, data_root, stage_idx);
 
     Fighter p1, p2;
     AppState state = tex_title_bg ? AppState::Title : AppState::Battle;
@@ -1826,6 +2187,7 @@ int main(int argc, char* argv[]) {
 
         if (bg_tex) { SDL_DestroyTexture(bg_tex); bg_tex = nullptr; }
         bg_tex = load_stage_bg(ren, data_root, stage_idx);
+        stage_anim.load(ren, data_root, stage_idx);
 
         int idx1 = resolve_slot(slot1);
         int idx2 = resolve_slot(slot2);
@@ -1893,13 +2255,17 @@ int main(int argc, char* argv[]) {
                         break;
                     case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:
                         stage_idx = (stage_idx + 22) % 23;
-                        if (bg_tex) SDL_DestroyTexture(bg_tex);
+                        stage_anim.destroy();
+    if (bg_tex) SDL_DestroyTexture(bg_tex);
                         bg_tex = load_stage_bg(ren, data_root, stage_idx);
+        stage_anim.load(ren, data_root, stage_idx);
                         break;
                     case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER:
                         stage_idx = (stage_idx + 1) % 23;
-                        if (bg_tex) SDL_DestroyTexture(bg_tex);
+                        stage_anim.destroy();
+    if (bg_tex) SDL_DestroyTexture(bg_tex);
                         bg_tex = load_stage_bg(ren, data_root, stage_idx);
+        stage_anim.load(ren, data_root, stage_idx);
                         break;
                     default: break;
                 }
@@ -1912,13 +2278,17 @@ int main(int argc, char* argv[]) {
                     case SDLK_F2: if (state == AppState::Battle) p2_ai = !p2_ai; break;
                     case SDLK_q:
                         stage_idx = (stage_idx + 22) % 23;
-                        if (bg_tex) SDL_DestroyTexture(bg_tex);
+                        stage_anim.destroy();
+    if (bg_tex) SDL_DestroyTexture(bg_tex);
                         bg_tex = load_stage_bg(ren, data_root, stage_idx);
+        stage_anim.load(ren, data_root, stage_idx);
                         break;
                     case SDLK_e:
                         stage_idx = (stage_idx + 1) % 23;
-                        if (bg_tex) SDL_DestroyTexture(bg_tex);
+                        stage_anim.destroy();
+    if (bg_tex) SDL_DestroyTexture(bg_tex);
                         bg_tex = load_stage_bg(ren, data_root, stage_idx);
+        stage_anim.load(ren, data_root, stage_idx);
                         break;
                     default: break;
                 }
@@ -2367,6 +2737,7 @@ int main(int argc, char* argv[]) {
             }
         }
 
+        stage_anim.update();
         fx.update(sounds);
         bool intro_lock = fx.locks_combat();
         if (intro_lock) {
@@ -2407,6 +2778,7 @@ int main(int argc, char* argv[]) {
             SDL_Rect bg_dst{0, 0, kLogicalW, kLogicalH};
             SDL_RenderCopy(ren, bg_tex, &bg_src, &bg_dst);
         }
+        stage_anim.render(ren, cam_x, cam_y);
 
         if (super_freeze > 0) {
             SDL_SetRenderDrawColor(ren, 10, 15, 45, 130);
@@ -2435,6 +2807,7 @@ int main(int argc, char* argv[]) {
     sounds.destroy();
     p1.destroy();
     p2.destroy();
+    stage_anim.destroy();
     if (bg_tex) SDL_DestroyTexture(bg_tex);
     if (pads[0]) SDL_GameControllerClose(pads[0]);
     if (pads[1]) SDL_GameControllerClose(pads[1]);
