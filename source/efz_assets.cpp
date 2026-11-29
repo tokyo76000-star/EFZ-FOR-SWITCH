@@ -311,13 +311,11 @@ bool load_sprite_dat(const std::string& path, SpritePack& out, int color_slot,
         for (size_t i = 0; i < total; ++i) {
             img.rgba[i] = pal32[decoded[i]];
         }
-                // Clean stray 1px BMP padding border lines (e.g. Kanna sprite #23 right-edge white line)
-        if (img.height >= 24 && img.width >= 8) {
+        // Clean stray 1px BMP padding border lines on all 4 edges (e.g. Kanna #23, Ikumi #1074..1077/#1095)
+        if (img.height >= 8 && img.width >= 8) {
             auto clean_edge_col = [&](uint16_t cx, uint16_t inner_x) {
-                int opaque = 0;
-                int inner_opaque = 0;
+                int opaque = 0, inner_opaque = 0, same_col = 0;
                 uint32_t first_col = 0;
-                int same_col = 0;
                 for (uint16_t y = 0; y < img.height; ++y) {
                     uint32_t p = img.rgba[static_cast<size_t>(y) * img.width + cx];
                     uint32_t pi = img.rgba[static_cast<size_t>(y) * img.width + inner_x];
@@ -328,16 +326,77 @@ bool load_sprite_dat(const std::string& path, SpritePack& out, int color_slot,
                     }
                     if ((pi >> 24) != 0) inner_opaque++;
                 }
-                // If >= 95% of the outermost 1px column is a solid single-color line while inner col isn't solid
-                if (opaque >= (img.height * 95) / 100 && same_col >= (opaque * 90) / 100 &&
-                    inner_opaque < (img.height * 85) / 100) {
+                bool solid_line = (opaque >= (img.height * 95) / 100 && same_col >= (opaque * 90) / 100 &&
+                                   inner_opaque < (img.height * 85) / 100);
+                bool detached_line = (opaque >= std::max(6, (img.height * 25) / 100) &&
+                                      inner_opaque <= std::max(2, (img.height * 8) / 100));
+                if (solid_line || detached_line) {
                     for (uint16_t y = 0; y < img.height; ++y) {
                         img.rgba[static_cast<size_t>(y) * img.width + cx] = 0x00000000u;
                     }
                 }
             };
+            auto clean_edge_row = [&](uint16_t ry, uint16_t inner_y) {
+                int opaque = 0, inner_opaque = 0, same_col = 0;
+                uint32_t first_col = 0;
+                for (uint16_t x = 0; x < img.width; ++x) {
+                    uint32_t p = img.rgba[static_cast<size_t>(ry) * img.width + x];
+                    uint32_t pi = img.rgba[static_cast<size_t>(inner_y) * img.width + x];
+                    if ((p >> 24) != 0) {
+                        opaque++;
+                        if (first_col == 0) first_col = p;
+                        if (p == first_col) same_col++;
+                    }
+                    if ((pi >> 24) != 0) inner_opaque++;
+                }
+                bool solid_line = (opaque >= (img.width * 95) / 100 && same_col >= (opaque * 90) / 100 &&
+                                   inner_opaque < (img.width * 85) / 100);
+                bool detached_line = (opaque >= std::max(6, (img.width * 25) / 100) &&
+                                      inner_opaque <= std::max(2, (img.width * 8) / 100));
+                if (solid_line || detached_line) {
+                    for (uint16_t x = 0; x < img.width; ++x) {
+                        img.rgba[static_cast<size_t>(ry) * img.width + x] = 0x00000000u;
+                    }
+                }
+            };
             clean_edge_col(0, 1);
+            // Strip 1..3px right-edge BMP 4-byte stride padding bars (e.g. Makoto, Ikumi, Kanna, Misuzu)
+            {
+                int pad_k = 0;
+                while (pad_k < 3 && (img.width - 1 - pad_k) > 1) {
+                    uint16_t cx = static_cast<uint16_t>(img.width - 1 - pad_k);
+                    int op = 0, same = 0;
+                    uint32_t fc = 0;
+                    for (uint16_t y = 0; y < img.height; ++y) {
+                        uint32_t p = img.rgba[static_cast<size_t>(y) * img.width + cx];
+                        if ((p >> 24) != 0) {
+                            op++;
+                            if (fc == 0) fc = p;
+                            if (p == fc) same++;
+                        }
+                    }
+                    if (op >= (img.height * 95) / 100 && same >= (op * 90) / 100) pad_k++;
+                    else break;
+                }
+                if (pad_k > 0) {
+                    uint16_t inner_x = static_cast<uint16_t>(img.width - 1 - pad_k);
+                    int in_op = 0;
+                    for (uint16_t y = 0; y < img.height; ++y) {
+                        if ((img.rgba[static_cast<size_t>(y) * img.width + inner_x] >> 24) != 0) in_op++;
+                    }
+                    if (in_op < (img.height * 85) / 100) {
+                        for (int k = 0; k < pad_k; ++k) {
+                            uint16_t cx = static_cast<uint16_t>(img.width - 1 - k);
+                            for (uint16_t y = 0; y < img.height; ++y) {
+                                img.rgba[static_cast<size_t>(y) * img.width + cx] = 0x00000000u;
+                            }
+                        }
+                    }
+                }
+            }
             clean_edge_col(static_cast<uint16_t>(img.width - 1), static_cast<uint16_t>(img.width - 2));
+            clean_edge_row(0, 1);
+            clean_edge_row(static_cast<uint16_t>(img.height - 1), static_cast<uint16_t>(img.height - 2));
         }
         out.sprites.push_back(std::move(img));
     }
@@ -379,10 +438,24 @@ bool load_pat(const std::string& path, PatFile& out) {
             f.height = read_i32_le(fp + 3 * 4);
             f.origin_x = read_i32_le(fp + 4 * 4);
             f.origin_y = read_i32_le(fp + 5 * 4);
+            f.damage = read_i32_le(fp + 6 * 4);
+            f.atk_flags = read_i32_le(fp + 7 * 4);
+            f.hit_pat_gnd = read_i32_le(fp + 8 * 4);
             f.flags = read_i32_le(fp + 9 * 4);
             f.hit_param = read_i32_le(fp + 10 * 4);
-            f.damage = read_i32_le(fp + 12 * 4);
+            f.chip_dmg = read_i32_le(fp + 11 * 4);
+            f.sp_gain_hit = read_i32_le(fp + 12 * 4);
             f.hitstun = read_i32_le(fp + 13 * 4);
+            uint32_t v14 = static_cast<uint32_t>(read_i32_le(fp + 14 * 4));
+            f.kb_vx = static_cast<int16_t>(v14 & 0xFFFFu);
+            f.kb_vy = static_cast<int16_t>((v14 >> 16) & 0xFFFFu);
+            uint32_t v15 = static_cast<uint32_t>(read_i32_le(fp + 15 * 4));
+            f.hit_level = static_cast<int16_t>(v15 & 0xFFFFu);
+            f.hit_se = static_cast<int16_t>((v15 >> 16) & 0xFFFFu);
+            f.hitstop_atk = read_i32_le(fp + 16 * 4);
+            f.hitstop_def = read_i32_le(fp + 17 * 4);
+            f.proration = read_i32_le(fp + 18 * 4);
+            f.hit_pat_air = read_i32_le(fp + 19 * 4);
 
             f.pushbox = Box{
                 read_i32_le(fp + 20 * 4),
@@ -402,7 +475,7 @@ bool load_pat(const std::string& path, PatFile& out) {
                 if (box.valid()) f.hurtboxes.push_back(box);
             }
 
-            if (f.damage > 0) {
+            if (f.damage > 0 || f.sp_gain_hit > 0 || f.atk_flags != 0) {
                 for (int b = 0; b < 7; ++b) {
                     int base = 32 + b * 4;
                     Box box{

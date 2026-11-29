@@ -36,16 +36,28 @@ struct Box {
 };
 
 struct PatFrame {
-    int32_t duration = 1;
-    int32_t image_index = 0;
-    int32_t width = 0;
-    int32_t height = 0;
-    int32_t origin_x = 0;
-    int32_t origin_y = 0;
-    int32_t flags = 0;
-    int32_t hit_param = 0; // vals[10]
-    int32_t damage = 0;    // vals[12]
-    int32_t hitstun = 0;   // vals[13]
+    int32_t duration = 1;      // vals[0]
+    int32_t image_index = 0;   // vals[1]
+    int32_t width = 0;         // vals[2]
+    int32_t height = 0;        // vals[3]
+    int32_t origin_x = 0;      // vals[4]
+    int32_t origin_y = 0;      // vals[5]
+    int32_t damage = 0;        // vals[6]  real EFZ attack damage (10000-HP scale, e.g. 180..800)
+    int32_t atk_flags = 0;     // vals[7]  0x01=stand-blockable, 0x02=crouch-blockable
+    int32_t hit_pat_gnd = 0;   // vals[8]  ground hit reaction pat_id (59/63/71/82)
+    int32_t flags = 0;         // vals[9]  state & cancel bitflags
+    int32_t hit_param = 0;     // vals[10] guard gauge damage
+    int32_t chip_dmg = 0;      // vals[11] chip / untech param
+    int32_t sp_gain_hit = 0;   // vals[12] SP meter gain on hit
+    int32_t hitstun = 0;       // vals[13] SP meter gain on guard / stun param
+    int16_t kb_vx = 0;         // vals[14] low16: knockback X
+    int16_t kb_vy = 0;         // vals[14] high16: knockback Y
+    int16_t hit_level = 0;     // vals[15] low16: hit strength (0=L,1=M,2=H)
+    int16_t hit_se = 0;        // vals[15] high16: hit SE id (11/12/13)
+    int32_t hitstop_atk = 0;   // vals[16] attacker hitstop
+    int32_t hitstop_def = 0;   // vals[17] defender hitstop
+    int32_t proration = 0;     // vals[18] combo damage scaling (870..990 => 87%..99%)
+    int32_t hit_pat_air = 0;   // vals[19] air/launch hit reaction pat_id
     Box pushbox;
     std::vector<Box> hurtboxes;
     std::vector<Box> hitboxes;
