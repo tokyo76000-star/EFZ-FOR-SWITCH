@@ -21,7 +21,9 @@ namespace {
 
 constexpr int kLogicalW = 640;
 constexpr int kLogicalH = 480;
-constexpr int kGroundY = 432;
+constexpr int kGroundY = 408;
+constexpr float kStageWorldW = 1280.0f;
+constexpr float kStageMargin = 72.0f;
 constexpr int kScale = 2;
 constexpr int kMaxHP = 1000;
 
@@ -217,6 +219,14 @@ struct EffectSystem {
     int32_t fx_frame = 0;
     int32_t fx_timer = 0;
 
+    int32_t ribbon_pat_id = -1; // pat 26 blue S-shaped light ribbon / pat 18 cyan flash
+    int32_t ribbon_frame = 0;
+    int32_t ribbon_timer = 0;
+
+    int32_t sub2_pat_id = -1; // pat 27 'The true eternal does exists here'
+    int32_t sub2_frame = 0;
+    int32_t sub2_timer = 0;
+
     bool active = false;
     std::vector<ActiveSpark> sparks;
 
@@ -230,7 +240,7 @@ struct EffectSystem {
         textures.assign(sp.sprites.size(), nullptr);
         const int32_t needed_ids[] = {
             0, 1, 3, 5, 6, 7, 8, 11, 12, 13, 14,
-            21, 22, 23, 24, 25, 30, 48, 57, 58, 59, 60
+            18, 19, 21, 22, 23, 24, 25, 26, 27, 30, 48, 49, 57, 58, 59, 60
         };
         for (int32_t pid : needed_ids) {
             const efz::PatAnimation* anim = pat.find_by_id(pid);
@@ -280,16 +290,24 @@ struct EffectSystem {
         fx_pat_id = 5; // horizontal speed streak + ring
         fx_frame = 0;
         fx_timer = 0;
+        ribbon_pat_id = 26; // Iconic EFZ blue S-shaped light ribbon!
+        ribbon_frame = 0;
+        ribbon_timer = 0;
+        sub2_pat_id = -1;
         active = !textures.empty();
     }
 
     void start_ko(bool double_ko) {
         seq_stage = 10;
-        main_pat_id = double_ko ? 30 : 48; // DOUBLE K.O or DOWN
+        main_pat_id = double_ko ? 30 : 19; // DOUBLE K.O or DOWN + 'Don't give up!'
         main_frame = 0;
         main_timer = 0;
         sub_pat_id = -1;
-        fx_pat_id = -1;
+        fx_pat_id = 49; // Blue glowing K.O. flash!
+        fx_frame = 0;
+        fx_timer = 0;
+        ribbon_pat_id = -1;
+        sub2_pat_id = -1;
         active = !textures.empty();
     }
 
@@ -339,6 +357,8 @@ struct EffectSystem {
 
         advance_layer(sub_pat_id, sub_frame, sub_timer, true);
         advance_layer(fx_pat_id, fx_frame, fx_timer, true);
+        advance_layer(ribbon_pat_id, ribbon_frame, ribbon_timer, true);
+        advance_layer(sub2_pat_id, sub2_frame, sub2_timer, true);
 
         const efz::PatAnimation* anim = pat.find_by_id(main_pat_id);
         if (!anim || anim->frames.empty()) { active = false; return; }
@@ -349,21 +369,25 @@ struct EffectSystem {
             main_frame++;
             if (main_frame >= static_cast<int32_t>(anim->frames.size())) {
                 if (seq_stage == 0) {
-                    // ROUND X -> GET READY? part 1 + hollow outline sweep (pat 6)
+                    // ROUND X -> GET READY? part 1 + hollow sweep (pat 6) + cyan band (pat 18) + subtitle (pat 27)
                     seq_stage = 1;
                     main_pat_id = 22; main_frame = 0; main_timer = 0;
                     sub_pat_id = -1;
                     fx_pat_id = 6; fx_frame = 0; fx_timer = 0;
+                    ribbon_pat_id = 18; ribbon_frame = 0; ribbon_timer = 0;
+                    sub2_pat_id = 27; sub2_frame = 0; sub2_timer = 0;
                 } else if (seq_stage == 1) {
                     // GET READY? part 1 -> GET READY? part 2
                     seq_stage = 2;
                     main_pat_id = 23; main_frame = 0; main_timer = 0;
                     fx_pat_id = -1;
                 } else if (seq_stage == 2) {
-                    // GET READY? -> ATTACK!! part 1 + motion-blur streak (pat 7)
+                    // GET READY? -> ATTACK!! part 1 + motion-blur streak (pat 7) + cyan band (pat 18)
                     seq_stage = 3;
                     main_pat_id = 24; main_frame = 0; main_timer = 0;
                     fx_pat_id = 7; fx_frame = 0; fx_timer = 0;
+                    ribbon_pat_id = 18; ribbon_frame = 0; ribbon_timer = 0;
+                    sub2_pat_id = -1;
                 } else if (seq_stage == 3) {
                     // ATTACK!! part 1 -> ATTACK!! part 2
                     seq_stage = 4;
@@ -400,10 +424,11 @@ struct EffectSystem {
         if (alpha != 255) SDL_SetTextureAlphaMod(tex, 255);
     }
 
-    void render_sparks(SDL_Renderer* ren) const {
+    void render_sparks(SDL_Renderer* ren, int cam_x_px, int cam_y_px) const {
         for (const auto& s : sparks) {
             draw_pat_frame(ren, s.pat_id, s.frame_idx,
-                           static_cast<int>(s.x), static_cast<int>(s.y), s.facing_right, 255);
+                           static_cast<int>(s.x) - cam_x_px,
+                           static_cast<int>(s.y) - cam_y_px, s.facing_right, 255);
         }
     }
 
@@ -416,12 +441,19 @@ struct EffectSystem {
             draw_pat_frame(ren, main_pat_id, main_frame, cx - 288, cy - 47, true, 255);
             return;
         }
+        if (ribbon_pat_id >= 0) {
+            int ry = (ribbon_pat_id == 26) ? (kLogicalH / 2) : cy;
+            draw_pat_frame(ren, ribbon_pat_id, ribbon_frame, cx, ry, true, 235);
+        }
         if (fx_pat_id >= 0) {
             draw_pat_frame(ren, fx_pat_id, fx_frame, cx, cy, true, 215);
         }
         draw_pat_frame(ren, main_pat_id, main_frame, cx, cy, true, 255);
         if (sub_pat_id >= 0) {
             draw_pat_frame(ren, sub_pat_id, sub_frame, cx, cy, true, 255);
+        }
+        if (sub2_pat_id >= 0) {
+            draw_pat_frame(ren, sub2_pat_id, sub2_frame, cx, cy + 54, true, 220);
         }
     }
 };
@@ -455,6 +487,9 @@ struct Fighter {
     int move_tier = 0; // 0=none, 1=light, 2=med, 3=heavy, 4=special, 5=super
     int dash_frames = 0;
     int dash_dir = 0; // +1 forward, -1 back
+    struct GhostFrame { float gx = 0; float gy = 0; int32_t img_idx = -1; int32_t ox = 0; int32_t oy = 0; bool fr = true; int life = 0; };
+    GhostFrame ghosts[4] = {};
+    int ghost_head = 0;
     int stun_frames = 0;
     int flash_frames = 0;
     bool flash_guard = false;
@@ -608,6 +643,7 @@ struct Fighter {
         move_tier = 0;
         dash_frames = 0;
         dash_dir = 0;
+        for (auto& g : ghosts) g.life = 0;
         stun_frames = 0;
         flash_frames = 0;
         combo_count = 0;
@@ -791,6 +827,13 @@ struct Fighter {
             display_hp = std::max(static_cast<float>(hp), display_hp - 4.5f);
         }
         if (flash_frames > 0) flash_frames--;
+        for (auto& g : ghosts) { if (g.life > 0) g.life--; }
+        if (dash_frames > 0 && (dash_frames % 3 == 0)) {
+            if (const efz::PatFrame* gf = current_frame()) {
+                ghosts[ghost_head] = {x, y, gf->image_index, gf->origin_x, gf->origin_y, facing_right, 10};
+                ghost_head = (ghost_head + 1) % 4;
+            }
+        }
         if (combo_display_timer > 0) {
             combo_display_timer--;
             if (combo_display_timer == 0) {
@@ -982,8 +1025,8 @@ struct Fighter {
             }
         }
 
-        if (x < 48.0f) x = 48.0f;
-        if (x > kLogicalW - 48.0f) x = kLogicalW - 48.0f;
+        if (x < kStageMargin) x = kStageMargin;
+        if (x > kStageWorldW - kStageMargin) x = kStageWorldW - kStageMargin;
 
         // Authentic Misuzu crow companion (Sora: pat 400 smooth 6-frame wingbeat behind head)
         if (has_crow && crow_pat_idx >= 0) {
@@ -1025,7 +1068,26 @@ struct Fighter {
         }
     }
 
-    void render(SDL_Renderer* ren, bool show_boxes) const {
+    void draw_ground_shadow(SDL_Renderer* ren, int sx, int ground_sy, float air_h) const {
+        float shrink = std::max(0.45f, 1.0f - air_h / 260.0f);
+        int rx = static_cast<int>(38.0f * shrink);
+        int ry = static_cast<int>(8.0f * shrink);
+        if (rx < 6 || ry < 2) return;
+        SDL_SetRenderDrawColor(ren, 0, 0, 0, 128);
+        for (int dy = -ry; dy <= ry; ++dy) {
+            float t = static_cast<float>(dy) / static_cast<float>(ry);
+            int half_w = static_cast<int>(static_cast<float>(rx) * std::sqrt(std::max(0.0f, 1.0f - t * t)));
+            if (half_w > 0) {
+                SDL_Rect span{sx - half_w, ground_sy + dy, half_w * 2, 1};
+                SDL_RenderFillRect(ren, &span);
+            }
+        }
+    }
+
+    void render(SDL_Renderer* ren, bool show_boxes, int cam_x_px, int cam_y_px) const {
+        // Authentic EFZ ground shadow under fighter feet (shrinks when airborne)
+        draw_ground_shadow(ren, static_cast<int>(x) - cam_x_px, kGroundY - cam_y_px,
+                           std::max(0.0f, static_cast<float>(kGroundY) - y));
         // Render Misuzu's crow (Sora) using exact frame origin_x / origin_y (zero wing-flap jitter!)
         if (has_crow && crow_pat_idx >= 0) {
             const auto& canim = pat.patterns[static_cast<size_t>(crow_pat_idx)];
@@ -1036,15 +1098,32 @@ struct Fighter {
                     SDL_Texture* ctex = textures[static_cast<size_t>(cf.image_index)];
                     int cw = 0, ch = 0;
                     SDL_QueryTexture(ctex, nullptr, nullptr, &cw, &ch);
-                    int cdx = facing_right
+                    int cdx = (facing_right
                         ? static_cast<int>(crow_x) - cf.origin_x * kScale
-                        : static_cast<int>(crow_x) - (cw - cf.origin_x) * kScale;
-                    int cdy = static_cast<int>(crow_y) - cf.origin_y * kScale;
+                        : static_cast<int>(crow_x) - (cw - cf.origin_x) * kScale) - cam_x_px;
+                    int cdy = static_cast<int>(crow_y) - cf.origin_y * kScale - cam_y_px;
                     SDL_Rect cdst{cdx, cdy, cw * kScale, ch * kScale};
                     SDL_RendererFlip cflip = facing_right ? SDL_FLIP_NONE : SDL_FLIP_HORIZONTAL;
                     SDL_RenderCopyEx(ren, ctex, nullptr, &cdst, 0.0, nullptr, cflip);
                 }
             }
+        }
+
+        // Render translucent dash afterimage ghosts
+        for (const auto& g : ghosts) {
+            if (g.life <= 0 || g.img_idx < 0 || static_cast<size_t>(g.img_idx) >= textures.size()) continue;
+            SDL_Texture* gt = textures[static_cast<size_t>(g.img_idx)];
+            if (!gt) continue;
+            int gw = 0, gh = 0;
+            SDL_QueryTexture(gt, nullptr, nullptr, &gw, &gh);
+            int gdx = (g.fr ? static_cast<int>(g.gx) - g.ox * kScale : static_cast<int>(g.gx) - (gw - g.ox) * kScale) - cam_x_px;
+            int gdy = static_cast<int>(g.gy) - g.oy * kScale - cam_y_px;
+            SDL_Rect gdst{gdx, gdy, gw * kScale, gh * kScale};
+            SDL_SetTextureColorMod(gt, 180, 200, 255);
+            SDL_SetTextureAlphaMod(gt, static_cast<Uint8>(g.life * 14));
+            SDL_RenderCopyEx(ren, gt, nullptr, &gdst, 0.0, nullptr, g.fr ? SDL_FLIP_NONE : SDL_FLIP_HORIZONTAL);
+            SDL_SetTextureAlphaMod(gt, 255);
+            SDL_SetTextureColorMod(gt, 255, 255, 255);
         }
 
         const efz::PatFrame* f = current_frame();
@@ -1065,13 +1144,14 @@ struct Fighter {
             SDL_SetTextureColorMod(tex, 255, 255, 255);
         }
 
-        SDL_Rect dst{draw_x, draw_y, tex_w * kScale, tex_h * kScale};
+        SDL_Rect dst{draw_x - cam_x_px, draw_y - cam_y_px, tex_w * kScale, tex_h * kScale};
         SDL_RendererFlip flip = facing_right ? SDL_FLIP_NONE : SDL_FLIP_HORIZONTAL;
         SDL_RenderCopyEx(ren, tex, nullptr, &dst, 0.0, nullptr, flip);
 
         if (show_boxes) {
             auto draw_box = [&](const efz::Box& b, Uint8 r, Uint8 g, Uint8 bl) {
                 SDL_Rect rc = to_world_rect(b, draw_x, draw_y, tex_w);
+                rc.x -= cam_x_px; rc.y -= cam_y_px;
                 if (rc.w <= 0 || rc.h <= 0) return;
                 SDL_SetRenderDrawColor(ren, r, g, bl, 70);
                 SDL_RenderFillRect(ren, &rc);
@@ -1184,11 +1264,18 @@ void resolve_pushboxes(Fighter& p1, Fighter& p2) {
 
     float push = static_cast<float>(overlap) * 0.5f + 0.5f;
     if (c1 <= c2) {
-        p1.x = std::max(48.0f, p1.x - push);
-        p2.x = std::min(static_cast<float>(kLogicalW - 48), p2.x + push);
+        p1.x = std::max(kStageMargin, p1.x - push);
+        p2.x = std::min(kStageWorldW - kStageMargin, p2.x + push);
     } else {
-        p1.x = std::min(static_cast<float>(kLogicalW - 48), p1.x + push);
-        p2.x = std::max(48.0f, p2.x - push);
+        p1.x = std::min(kStageWorldW - kStageMargin, p1.x + push);
+        p2.x = std::max(kStageMargin, p2.x - push);
+    }
+    // Keep max horizontal distance within one screen (540px) like EFZ camera tether
+    float dx_sep = p2.x - p1.x;
+    if (std::fabs(dx_sep) > 540.0f) {
+        float mid = (p1.x + p2.x) * 0.5f;
+        if (dx_sep > 0) { p1.x = mid - 270.0f; p2.x = mid + 270.0f; }
+        else            { p1.x = mid + 270.0f; p2.x = mid - 270.0f; }
     }
 }
 
@@ -1482,7 +1569,7 @@ int main(int argc, char* argv[]) {
     bool audio_ok = (Mix_OpenAudio(22050, AUDIO_S16SYS, 2, 1024) == 0);
 
     SDL_Window* win = SDL_CreateWindow(
-        "Eternal Fighter Zero - Switch Native Port v0.4",
+        "Eternal Fighter Zero - Switch Native Port v0.4.1",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         1280, 720,
 #ifdef __SWITCH__
@@ -1586,6 +1673,7 @@ int main(int argc, char* argv[]) {
     bool prev_p1_btns[6] = {};
     bool prev_p2_btns[6] = {};
     int p1_wins = 0, p2_wins = 0, round_num = 1, super_freeze = 0;
+    float cam_x = 160.0f, cam_y = 240.0f; // 320x240 camera window inside 640x480 stage
     Uint32 fps_last_tick = SDL_GetTicks();
     int fps_frames = 0, cur_fps = 60;
     bool prev_zl = false, prev_zr = false;
@@ -1635,8 +1723,9 @@ int main(int argc, char* argv[]) {
         p2.load_character(ren, roster[idx2], idx2, gslot2, audio_ok, p2_col);
         p2.mirror_tint = (idx1 == idx2 && p1_col.slot == p2_col.slot && !p1_col.edit_mode && !p2_col.edit_mode);
         p1_wins = 0; p2_wins = 0; round_num = 1; super_freeze = 0;
-        p1.reset_round(210.0f, true, true);
-        p2.reset_round(430.0f, false, true);
+        cam_x = 160.0f; cam_y = 240.0f;
+        p1.reset_round(530.0f, true, true);
+        p2.reset_round(750.0f, false, true);
 
         if (mode == GameMode::VsHuman) p2_ai = (pads[1] == nullptr);
         else if (mode == GameMode::Practice) p2_ai = false;
@@ -1900,17 +1989,17 @@ int main(int argc, char* argv[]) {
                 SDL_RenderCopy(ren, tex_csel_bg, &src, &dst);
             }
 
-            // 1P Portrait (left side): exact 1:1 PC 2x scale (640x480), flipped to face center
+            // 1P Portrait (left side): PC-aligned -192 offset (centered cleanly across all 24 chars)
             bool show_p1_portrait = (cs_step != CharSelStep::PickP1Char) && p1_portrait_tex;
             if (show_p1_portrait) {
-                SDL_Rect dst{-256, 0, 640, 480};
+                SDL_Rect dst{-192, 0, 640, 480};
                 SDL_RenderCopyEx(ren, p1_portrait_tex, nullptr, &dst, 0.0, nullptr, SDL_FLIP_HORIZONTAL);
             }
 
-            // 2P Portrait (right side): exact 1:1 PC 2x scale (640x480), unflipped to face center
+            // 2P Portrait (right side): PC-aligned +192 offset (centered cleanly across all 24 chars)
             bool show_p2_portrait = (cs_step == CharSelStep::PickP2Color) && p2_portrait_tex;
             if (show_p2_portrait) {
-                SDL_Rect dst{256, 0, 640, 480};
+                SDL_Rect dst{192, 0, 640, 480};
                 SDL_RenderCopy(ren, p2_portrait_tex, nullptr, &dst);
             }
 
@@ -2098,7 +2187,7 @@ int main(int argc, char* argv[]) {
                     if (to_lower_str(kGridRoster[gs]) == to_lower_str(roster[next1].name)) gs1 = gs;
                 ColorChoice def_c;
                 p1.load_character(ren, roster[next1], next1, gs1, audio_ok, def_c);
-                p1.reset_round(210.0f, true, false);
+                p1.reset_round(530.0f, true, false);
                 p2.mirror_tint = (p1.char_index == p2.char_index);
             }
             if (cur_zr && !prev_zr) {
@@ -2108,7 +2197,7 @@ int main(int argc, char* argv[]) {
                     if (to_lower_str(kGridRoster[gs]) == to_lower_str(roster[next2].name)) gs2 = gs;
                 ColorChoice def_c;
                 p2.load_character(ren, roster[next2], next2, gs2, audio_ok, def_c);
-                p2.reset_round(430.0f, false, false);
+                p2.reset_round(750.0f, false, false);
                 p2.mirror_tint = (p1.char_index == p2.char_index);
             }
         }
@@ -2148,8 +2237,8 @@ int main(int argc, char* argv[]) {
                 } else {
                     round_num++;
                 }
-                p1.reset_round(210.0f, true, match_over);
-                p2.reset_round(430.0f, false, match_over);
+                p1.reset_round(530.0f, true, match_over);
+                p2.reset_round(750.0f, false, match_over);
                 fx.clear_sparks();
                 fx.start_round_intro(round_num);
             }
@@ -2179,9 +2268,21 @@ int main(int argc, char* argv[]) {
         SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
         SDL_RenderClear(ren);
 
+        // Authentic EFZ 320x240 camera smoothly tracking midpoint inside 640x480 stage
+        float mid_world_x = (p1.x + p2.x) * 0.5f;
+        float target_cam_x = std::max(0.0f, std::min(320.0f, (mid_world_x * 0.5f) - 160.0f));
+        float top_air_y = std::min(p1.y, p2.y);
+        float lift = std::max(0.0f, (static_cast<float>(kGroundY) - top_air_y) * 0.35f);
+        float target_cam_y = std::max(150.0f, 240.0f - lift);
+        cam_x += (target_cam_x - cam_x) * 0.18f;
+        cam_y += (target_cam_y - cam_y) * 0.18f;
+        int cam_x_px = static_cast<int>(cam_x * 2.0f);
+        int cam_y_px = static_cast<int>((cam_y - 240.0f) * 2.0f);
+
         if (bg_tex) {
+            SDL_Rect bg_src{static_cast<int>(cam_x), static_cast<int>(cam_y), 320, 240};
             SDL_Rect bg_dst{0, 0, kLogicalW, kLogicalH};
-            SDL_RenderCopy(ren, bg_tex, nullptr, &bg_dst);
+            SDL_RenderCopy(ren, bg_tex, &bg_src, &bg_dst);
         }
 
         if (super_freeze > 0) {
@@ -2190,9 +2291,9 @@ int main(int argc, char* argv[]) {
             SDL_RenderFillRect(ren, &full);
         }
 
-        p1.render(ren, show_boxes);
-        p2.render(ren, show_boxes);
-        fx.render_sparks(ren);
+        p1.render(ren, show_boxes, cam_x_px, cam_y_px);
+        p2.render(ren, show_boxes, cam_x_px, cam_y_px);
+        fx.render_sparks(ren, cam_x_px, cam_y_px);
         draw_hud(ren, tex_obj, tex_csel_ob, p1, p2, p1_wins, p2_wins, cur_fps);
         fx.render_announcer(ren);
         SDL_RenderPresent(ren);
