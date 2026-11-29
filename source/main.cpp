@@ -1542,7 +1542,7 @@ struct Fighter {
                 bool is_new_move = (cur_pid != last_rule_pat_id);
                 last_rule_pat_id = cur_pid;
                 last_rule_frame = frame_idx;
-                bool spawned_sub_this_frame = false;
+                int spawned_sub_this_frame = 0;
                 bool played_se_this_frame = false;
                 bool played_vo_this_frame = false;
                 for (int ri = 0; ri < exe_rules->count; ++ri) {
@@ -1557,7 +1557,7 @@ struct Fighter {
                             play_voice(static_cast<size_t>(rule.voice_id));
                             played_vo_this_frame = true;
                         }
-                        if (!spawned_sub_this_frame && rule.sub_pat_id >= 400) {
+                        if (spawned_sub_this_frame < 2 && rule.sub_pat_id >= 400) {
                             int32_t sp_idx = find_pattern_index(rule.sub_pat_id);
                             if (sp_idx >= 0 && static_cast<size_t>(sp_idx) < pat.patterns.size()) {
                                 const auto& sp_anim = pat.patterns[static_cast<size_t>(sp_idx)];
@@ -1572,13 +1572,13 @@ struct Fighter {
                                 if (cur_pid < 250) {
                                     spawn_sub_entity(sp_idx, sx, sy, 0.0f, 0.0f, 0, 20, 0, true, false);
                                 } else {
-                                    bool is_proj = has_hb && (sp_anim.frames.size() <= 10);
+                                    bool is_proj = has_hb && (sp_anim.frames.size() <= 24);
                                     float svx = is_proj ? (dir * (cur_pid >= 300 ? 6.4f : 5.2f)) : 0.0f;
                                     int hits  = has_hb ? (cur_pid >= 300 ? 3 : 1) : 0;
                                     int life  = is_proj ? 65 : 28;
-                                    spawn_sub_entity(sp_idx, sx, sy, svx, 0.0f, hits, life, max_d, !has_hb, is_proj);
+                                    spawn_sub_entity(sp_idx, sx, sy, svx, 0.0f, hits, life, max_d, !has_hb, is_proj && sp_anim.frames.size() <= 10);
                                 }
-                                spawned_sub_this_frame = true;
+                                spawned_sub_this_frame++;
                                 pending_proj_spawn = false;
                             }
                         }
@@ -2177,6 +2177,36 @@ SDL_Texture* load_stage_bg(SDL_Renderer* ren, const std::string& data_root, int 
     efz::RawImage img;
     if (!efz::load_raw_dat(full, img, true, false)) return nullptr;
     return create_texture_from_raw(ren, img);
+}
+
+// Exact EFZ.exe @ 0x75448f (play_se(40 + char_id)) & 0x76da20 character factory order:
+int char_select_voice_id(const std::string& name) {
+    std::string low = to_lower_str(name);
+    if (low == "nanase")   return 40;
+    if (low == "ayu")      return 41;
+    if (low == "mai")      return 42;
+    if (low == "makoto")   return 43;
+    if (low == "akane")    return 44;
+    if (low == "mayu")     return 45;
+    if (low == "nagamori") return 46;
+    if (low == "misaki")   return 47;
+    if (low == "shiori")   return 48;
+    if (low == "sayuri")   return 49;
+    if (low == "nayuki")   return 50;
+    if (low == "mio")      return 51;
+    if (low == "exnanase") return 52;
+    if (low == "kaori")    return 53;
+    if (low == "ikumi")    return 54;
+    if (low == "mishio")   return 55;
+    if (low == "akiko")    return 56;
+    if (low == "nayukib")  return 57;
+    if (low == "mizukab")  return 58;
+    if (low == "kanna")    return 59;
+    if (low == "kano")     return 60;
+    if (low == "minagi")   return 61;
+    if (low == "misuzu")   return 63;
+    if (low == "mizuka")   return 64;
+    return -1;
 }
 
 int find_roster_index_by_name(const std::vector<efz::CharacterEntry>& roster, const std::string& name) {
@@ -2821,6 +2851,7 @@ int main(int argc, char* argv[]) {
                     if (cs_step == CharSelStep::PickP2Char) {
                         cs_step = CharSelStep::PickP1Color;
                     } else {
+                        if (audio_ok) sounds.stop_bgm();
                         state = AppState::Title;
                     }
                 } else if (menu_confirm) {
@@ -2837,6 +2868,8 @@ int main(int argc, char* argv[]) {
                                 cs_step = CharSelStep::PickP2Char;
                             }
                         } else {
+                            int vid = char_select_voice_id(kGridRoster[cs_p1_slot]);
+                            if (audio_ok && vid >= 0) sounds.play_id(vid);
                             p1_col = ColorChoice{};
                             refresh_p1_portrait();
                             cs_step = CharSelStep::PickP1Color;
@@ -2847,6 +2880,8 @@ int main(int argc, char* argv[]) {
                             load_stage_preview(stage_idx);
                             state = AppState::StageSelect;
                         } else {
+                            int vid = char_select_voice_id(kGridRoster[cs_p2_slot]);
+                            if (audio_ok && vid >= 0) sounds.play_id(vid);
                             p2_col = ColorChoice{};
                             refresh_p2_portrait();
                             cs_step = CharSelStep::PickP2Color;
