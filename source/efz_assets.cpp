@@ -299,6 +299,34 @@ bool load_sprite_dat(const std::string& path, SpritePack& out, int color_slot,
         for (size_t i = 0; i < total; ++i) {
             img.rgba[i] = pal32[decoded[i]];
         }
+                // Clean stray 1px BMP padding border lines (e.g. Kanna sprite #23 right-edge white line)
+        if (img.height >= 24 && img.width >= 8) {
+            auto clean_edge_col = [&](uint16_t cx, uint16_t inner_x) {
+                int opaque = 0;
+                int inner_opaque = 0;
+                uint32_t first_col = 0;
+                int same_col = 0;
+                for (uint16_t y = 0; y < img.height; ++y) {
+                    uint32_t p = img.rgba[static_cast<size_t>(y) * img.width + cx];
+                    uint32_t pi = img.rgba[static_cast<size_t>(y) * img.width + inner_x];
+                    if ((p >> 24) != 0) {
+                        opaque++;
+                        if (first_col == 0) first_col = p;
+                        if (p == first_col) same_col++;
+                    }
+                    if ((pi >> 24) != 0) inner_opaque++;
+                }
+                // If >= 95% of the outermost 1px column is a solid single-color line while inner col isn't solid
+                if (opaque >= (img.height * 95) / 100 && same_col >= (opaque * 90) / 100 &&
+                    inner_opaque < (img.height * 85) / 100) {
+                    for (uint16_t y = 0; y < img.height; ++y) {
+                        img.rgba[static_cast<size_t>(y) * img.width + cx] = 0x00000000u;
+                    }
+                }
+            };
+            clean_edge_col(0, 1);
+            clean_edge_col(static_cast<uint16_t>(img.width - 1), static_cast<uint16_t>(img.width - 2));
+        }
         out.sprites.push_back(std::move(img));
     }
 
