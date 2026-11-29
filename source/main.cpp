@@ -209,6 +209,12 @@ struct SoundBank {
         }
     }
 
+    void stop_bgm() {
+        Mix_HaltMusic();
+        if (bgm) { Mix_FreeMusic(bgm); bgm = nullptr; }
+        current_bgm_id = -1;
+    }
+
     void play_bgm(int bgm_id, bool loop = true) {
         if (root.empty()) return;
         if (current_bgm_id == bgm_id && bgm != nullptr) return;
@@ -254,7 +260,7 @@ struct SoundBank {
         se_special   = load_se_id(33);
         se_super     = load_se_id(37);
         apply_volumes();
-        play_bgm(1, true); // EFZ 4.02 Memorial Title BGM01.WAV (0x759bc2)
+        // EFZ.exe Title Screen has NO BGM — only menu SE! BGM starts on Character Select (BGM01.WAV @ 0x759bd4)
     }
 
     mutable Mix_Chunk* se_cache[65] = {};
@@ -1540,14 +1546,12 @@ struct Fighter {
                                     if (!sf.hitboxes.empty() && sf.damage > 0) { has_hb = true; max_d = std::max(max_d, sf.damage); }
                                 }
                                 float dir = facing_right ? 1.0f : -1.0f;
+                                float sx = x + dir * static_cast<float>(rule.dx * kScale);
+                                float sy = y - static_cast<float>(rule.dy * kScale);
                                 if (cur_pid < 250) {
-                                    // Normal moves: ONLY pure anchored visual slash/aura effect, never flying fireballs!
-                                    spawn_sub_entity(sp_idx, x + dir * 28.0f, y - 78.0f, 0.0f, 0.0f, 0, 20, 0, true, false);
+                                    spawn_sub_entity(sp_idx, sx, sy, 0.0f, 0.0f, 0, 20, 0, true, false);
                                 } else {
-                                    // Specials (250..299) & Supers (300..370)
                                     float svx = has_hb ? (dir * (cur_pid >= 300 ? 7.2f : 5.8f)) : 0.0f;
-                                    float sx  = x + dir * (has_hb ? 48.0f : 32.0f);
-                                    float sy  = y - 80.0f;
                                     int hits  = has_hb ? (cur_pid >= 300 ? 3 : 1) : 0;
                                     int life  = has_hb ? 70 : 28;
                                     spawn_sub_entity(sp_idx, sx, sy, svx, 0.0f, hits, life, max_d, !has_hb, has_hb && sp_anim.frames.size() <= 8);
@@ -2228,7 +2232,7 @@ int main(int argc, char* argv[]) {
     bool audio_ok = (Mix_OpenAudio(22050, AUDIO_S16SYS, 2, 1024) == 0);
 
     SDL_Window* win = SDL_CreateWindow(
-        "Eternal Fighter Zero - Switch Native Port v0.9.1",
+        "Eternal Fighter Zero - Switch Native Port v1.0",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         1280, 720,
 #ifdef __SWITCH__
@@ -2548,13 +2552,17 @@ int main(int argc, char* argv[]) {
         if (state == AppState::Title) {
             if (menu_up) {
                 title_cursor = (title_cursor + 6) % 7;
+                sounds.play(sounds.se_move);
             } else if (menu_down) {
                 title_cursor = (title_cursor + 1) % 7;
+                sounds.play(sounds.se_move);
             } else if (menu_confirm || btn_plus) {
+                sounds.play(sounds.se_confirm);
                 if (title_cursor == 6) {
                     running = false;
                 } else if (title_cursor == 4) {
                     cfg_cursor = 0;
+                    if (audio_ok) sounds.play_bgm(7, true); // EFZ.exe @ 0x75a586: Memorial Config BGM07.WAV!
                     state = AppState::Config;
                 } else if (title_cursor <= 3) {
                     if (title_cursor == 0) mode = GameMode::Arcade;
@@ -2566,7 +2574,7 @@ int main(int argc, char* argv[]) {
                     p2_col = ColorChoice{};
                     if (p1_portrait_tex) { SDL_DestroyTexture(p1_portrait_tex); p1_portrait_tex = nullptr; }
                     if (p2_portrait_tex) { SDL_DestroyTexture(p2_portrait_tex); p2_portrait_tex = nullptr; }
-                    if (audio_ok) sounds.play_bgm(7, true); // EFZ 4.02 Memorial CharSel BGM07.WAV!
+                    if (audio_ok) sounds.play_bgm(1, true); // EFZ.exe @ 0x759bd4: Memorial CharSel BGM01.WAV!
                     state = AppState::CharSelect;
                 }
             }
@@ -2611,6 +2619,7 @@ int main(int argc, char* argv[]) {
             }
             if (menu_cancel || btn_plus) {
                 sounds.play(sounds.se_cancel);
+                if (audio_ok) sounds.stop_bgm();
                 state = AppState::Title;
                 continue;
             }
@@ -2658,7 +2667,7 @@ int main(int argc, char* argv[]) {
         if (state == AppState::StaffRoll) {
             stfr_scroll += 1.2f;
             if (menu_confirm || menu_cancel || btn_plus || stfr_scroll > 5040.0f) {
-                if (audio_ok) sounds.play_bgm(1, true);
+                if (audio_ok) sounds.stop_bgm();
                 state = AppState::Title;
                 continue;
             }
@@ -2693,7 +2702,7 @@ int main(int argc, char* argv[]) {
             }
             if (menu_cancel || btn_plus) {
                 sounds.play(sounds.se_cancel);
-                if (audio_ok) sounds.play_bgm(7, true);
+                if (audio_ok) sounds.play_bgm(1, true);
                 cs_step = CharSelStep::PickP1Char;
                 state = AppState::CharSelect;
                 continue;
@@ -3024,7 +3033,7 @@ int main(int argc, char* argv[]) {
             cs_step = CharSelStep::PickP1Char;
             if (p1_portrait_tex) { SDL_DestroyTexture(p1_portrait_tex); p1_portrait_tex = nullptr; }
             if (p2_portrait_tex) { SDL_DestroyTexture(p2_portrait_tex); p2_portrait_tex = nullptr; }
-            if (audio_ok) sounds.play_bgm(7, true);
+            if (audio_ok) sounds.play_bgm(1, true);
             state = AppState::CharSelect;
             continue;
         }
