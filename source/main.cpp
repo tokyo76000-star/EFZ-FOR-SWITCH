@@ -340,6 +340,7 @@ struct EffectSystem {
 
     bool active = false;
     std::vector<ActiveSpark> sparks;
+    std::vector<efz::ColorRGBA> shared_palette;
 
     void load(SDL_Renderer* ren, const std::string& data_root) {
         std::string dat_path = efz::resolve_path_ci(data_root, "SYSTEM/EFFECT/effect.dat");
@@ -347,6 +348,7 @@ struct EffectSystem {
         efz::SpritePack sp;
         if (!efz::load_pat(pat_path, pat)) return;
         if (!efz::load_sprite_dat(dat_path, sp, 0, nullptr, 81)) return;
+        shared_palette = sp.palette;
 
         textures.assign(sp.sprites.size(), nullptr);
         for (const auto& anim_obj : pat.patterns) {
@@ -513,7 +515,7 @@ struct EffectSystem {
     }
 
     void draw_pat_frame(SDL_Renderer* ren, int32_t pid, int32_t fidx, int anchor_x, int anchor_y,
-                        bool facing_right = true, Uint8 alpha = 255) const {
+                        bool facing_right = true, Uint8 alpha = 255, bool additive = false) const {
         if (pid < 0) return;
         const efz::PatAnimation* anim = pat.find_by_id(pid);
         if (!anim || anim->frames.empty()) return;
@@ -522,22 +524,26 @@ struct EffectSystem {
         if (f.image_index < 0 || static_cast<size_t>(f.image_index) >= textures.size()) return;
         SDL_Texture* tex = textures[static_cast<size_t>(f.image_index)];
         if (!tex) return;
-        int w = 0, h = 0;
+        int w = f.width, h = f.height;
         SDL_QueryTexture(tex, nullptr, nullptr, &w, &h);
         int dx = facing_right ? (anchor_x - f.origin_x * kScale) : (anchor_x - (w - f.origin_x) * kScale);
         int dy = anchor_y - f.origin_y * kScale;
         SDL_Rect dst{dx, dy, w * kScale, h * kScale};
+        if (additive) SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_ADD);
         SDL_SetTextureAlphaMod(tex, alpha);
         SDL_RendererFlip flip = facing_right ? SDL_FLIP_NONE : SDL_FLIP_HORIZONTAL;
         SDL_RenderCopyEx(ren, tex, nullptr, &dst, 0.0, nullptr, flip);
         if (alpha != 255) SDL_SetTextureAlphaMod(tex, 255);
+        if (additive) SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
     }
 
     void render_sparks(SDL_Renderer* ren, int cam_x_px, int cam_y_px) const {
         for (const auto& s : sparks) {
+            bool use_add = (s.pat_id <= 16 && s.pat_id != 8);
+            Uint8 al = use_add ? 205 : 255;
             draw_pat_frame(ren, s.pat_id, s.frame_idx,
                            static_cast<int>(s.x) - cam_x_px,
-                           static_cast<int>(s.y) - cam_y_px, s.facing_right, 255);
+                           static_cast<int>(s.y) - cam_y_px, s.facing_right, al, use_add);
         }
     }
 
@@ -552,10 +558,11 @@ struct EffectSystem {
         }
         if (ribbon_pat_id >= 0) {
             int ry = (ribbon_pat_id == 26) ? (kLogicalH / 2) : cy;
-            draw_pat_frame(ren, ribbon_pat_id, ribbon_frame, cx, ry, true, 235);
+            // Original EFZ ribbon (pat 26 / 18) is translucent additive light!
+            draw_pat_frame(ren, ribbon_pat_id, ribbon_frame, cx, ry, true, 165, true);
         }
         if (fx_pat_id >= 0) {
-            draw_pat_frame(ren, fx_pat_id, fx_frame, cx, cy, true, 215);
+            draw_pat_frame(ren, fx_pat_id, fx_frame, cx, cy, true, 175, true);
         }
         draw_pat_frame(ren, main_pat_id, main_frame, cx, cy, true, 255);
         if (sub_pat_id >= 0) {
@@ -817,7 +824,8 @@ struct Fighter {
     }
 
     bool load_character(SDL_Renderer* ren, const efz::CharacterEntry& entry, int idx, int slot_in_grid,
-                        bool audio_ok, const ColorChoice& col) {
+                        bool audio_ok, const ColorChoice& col,
+                        const std::vector<efz::ColorRGBA>* effect_pal = nullptr) {
         destroy();
         char_name = entry.name;
         char_index = idx;
@@ -828,7 +836,7 @@ struct Fighter {
         const std::vector<efz::ColorRGBA>* cpal = (col.edit_mode && !col.custom_pal.empty())
             ? &col.custom_pal : nullptr;
 
-        if (!efz::load_sprite_dat(entry.dat_path, pack, col.slot, cpal)) return false;
+        if (!efz::load_sprite_dat(entry.dat_path, pack, col.slot, cpal, 0x80, effect_pal)) return false;
         if (!efz::load_pat(entry.pat_path, pat)) return false;
 
         textures.reserve(pack.sprites.size());
@@ -1072,11 +1080,13 @@ struct Fighter {
         flash_guard = guarded;
 
         if (hp <= 0) {
-            stun_frames = 70;
+            stun_frames = 180;
             knocked_down = true;
-            vy = -7.8f;
+            vy = -8.2f;
+            vx = push_dir * 6.5f;
             grounded = false;
-            set_pattern_by_id(profile ? profile->p_kd : 50, true);
+            int32_t ko_pat = (find_pattern_index(60) >= 0) ? 60 : ((find_pattern_index(68) >= 0) ? 68 : 50);
+            set_pattern_by_id(ko_pat, true);
             sounds.play(sounds.se_ko);
             return final_dmg;
         }
@@ -1187,11 +1197,14 @@ struct Fighter {
             static constexpr int kDP[3]    = {6, 2, 3};
             static constexpr int kDD[3]    = {2, 5, 2};
             static constexpr int kDQCF[5]  = {2, 3, 6, 2, 6};
-            bool m_qcf  = match_motion(kQCF, 3, 5, 13);
-            bool m_qcb  = match_motion(kQCB, 3, 5, 13);
-            bool m_dp   = (np == 3 || np == 6) && match_motion(kDP, 3, 4, 12);
-            bool m_dd   = (np == 2) && match_motion(kDD, 3, 4, 12);
-            bool m_dqcf = match_motion(kDQCF, 5, 6, 16);
+            static constexpr int kQCF_fast[2] = {2, 6};
+            static constexpr int kQCB_fast[2] = {2, 4};
+            static constexpr int kDP_fast[3]  = {6, 2, 6};
+            bool m_qcf  = match_motion(kQCF, 3, 10, 22) || match_motion(kQCF_fast, 2, 5, 10);
+            bool m_qcb  = match_motion(kQCB, 3, 10, 22) || match_motion(kQCB_fast, 2, 5, 10);
+            bool m_dp   = (np == 3 || np == 6) && (match_motion(kDP, 3, 8, 20) || match_motion(kDP_fast, 3, 8, 20));
+            bool m_dd   = (np == 2 || np == 1 || np == 3) && match_motion(kDD, 3, 8, 20);
+            bool m_dqcf = match_motion(kDQCF, 5, 10, 28);
 
             int wanted_tier = 0;
             int32_t atk_id = 200;
@@ -1451,7 +1464,14 @@ struct Fighter {
                 grounded = true;
                 air_dash_used = false;
                 double_jump_used = false;
-                if (knocked_down && hp > 0) {
+                if (hp <= 0) {
+                    // Stay lying down on KO! Never stand back up into idle!
+                    knocked_down = false;
+                    vx = 0.0f;
+                    fx.spawn_spark(3, x, static_cast<float>(kGroundY) - 6.0f, facing_right);
+                    if (find_pattern_index(68) >= 0) set_pattern_by_id(68, true);
+                    else if (find_pattern_index(60) >= 0) { set_pattern_by_id(60, true); frame_idx = 1; }
+                } else if (knocked_down && hp > 0) {
                     knocked_down = false;
                     stun_frames = 14;
                     wakeup_invuln = 18;
@@ -1661,7 +1681,7 @@ struct Fighter {
             frame_timer = 0;
             frame_idx++;
             if (frame_idx >= static_cast<int32_t>(anim.frames.size())) {
-                if (stun_frames > 0) {
+                if (stun_frames > 0 || hp <= 0) {
                     frame_idx = static_cast<int32_t>(anim.frames.size()) - 1;
                 } else if (action_locked) {
                     const efz::ExeMoveData* emd = efz::find_exe_move_data(to_lower_str(char_name), anim.id);
@@ -1808,8 +1828,15 @@ struct Fighter {
             int edy = static_cast<int>(e.y) - ef.origin_y * kScale - cam_y_px;
             SDL_Rect edst{edx, edy, ew * kScale, eh * kScale};
             SDL_SetTextureColorMod(etex, 255, 255, 255);
-            SDL_SetTextureAlphaMod(etex, e.visual_only ? 220 : 255);
+            bool add_sub = (e.visual_only && move_tier == 5);
+            SDL_SetTextureAlphaMod(etex, e.visual_only ? (add_sub ? 185 : 215) : 255);
+            if (add_sub) {
+                SDL_SetTextureBlendMode(etex, SDL_BLENDMODE_ADD);
+            }
             SDL_RenderCopyEx(ren, etex, nullptr, &edst, 0.0, nullptr, e.facing_right ? SDL_FLIP_NONE : SDL_FLIP_HORIZONTAL);
+            if (add_sub) {
+                SDL_SetTextureBlendMode(etex, SDL_BLENDMODE_BLEND);
+            }
             SDL_SetTextureAlphaMod(etex, 255);
         }
     }
@@ -2037,16 +2064,38 @@ bool check_attack_hit(Fighter& atk, Fighter& def, const InputState& def_in,
     if (atk.move_has_hit || def.hp <= 0) return hit_any;
     const efz::PatFrame* af = atk.current_frame();
     const efz::PatFrame* df = def.current_frame();
-    if (!af || !df || af->hitboxes.empty() || df->hurtboxes.empty()) return false;
+    if (!af || !df) return hit_any;
 
     int ax, ay, atw, ath;
     int dx, dy, dtw, dth;
     atk.get_draw_origin(ax, ay, atw, ath);
     def.get_draw_origin(dx, dy, dtw, dth);
 
-    for (const auto& hb : af->hitboxes) {
+    // Build effective hurtboxes (fallback to character body if frame omits hurtbox)
+    std::vector<efz::Box> eff_hurts = df->hurtboxes;
+    if (eff_hurts.empty()) {
+        eff_hurts.push_back(efz::Box{12, 16, std::max(28, dtw - 12), std::max(40, dth - 4)});
+    }
+    // Build effective hitboxes (if special/super frame has damage>0 or active mid-frames without explicit .pat box)
+    std::vector<efz::Box> eff_hits = af->hitboxes;
+    int eff_dmg = af->damage;
+    if (eff_hits.empty() && atk.move_tier >= 4 && atk.frame_idx >= 1) {
+        bool has_pat_boxes = false;
+        if (atk.pat_idx >= 0 && static_cast<size_t>(atk.pat_idx) < atk.pat.patterns.size()) {
+            for (const auto& pf : atk.pat.patterns[static_cast<size_t>(atk.pat_idx)].frames) {
+                if (!pf.hitboxes.empty()) { has_pat_boxes = true; break; }
+            }
+        }
+        if (!has_pat_boxes && atk.sub_entities.empty()) {
+            eff_hits.push_back(efz::Box{std::max(10, atw / 2), 16, std::max(36, atw + 18), std::max(44, ath - 10)});
+            eff_dmg = std::max(eff_dmg, atk.move_tier == 5 ? 85 : 55);
+        }
+    }
+    if (eff_hits.empty()) return hit_any;
+
+    for (const auto& hb : eff_hits) {
         SDL_Rect a_rc = atk.to_world_rect(hb, ax, ay, atw);
-        for (const auto& hurt : df->hurtboxes) {
+        for (const auto& hurt : eff_hurts) {
             SDL_Rect d_rc = def.to_world_rect(hurt, dx, dy, dtw);
             if (rects_overlap(a_rc, d_rc)) {
                 atk.move_has_hit = true;
@@ -2062,7 +2111,7 @@ bool check_attack_hit(Fighter& atk, Fighter& def, const InputState& def_in,
                 }
                 bool is_counter = !guarded && def.action_locked && def.stun_frames == 0 && def.move_tier > 0;
                 bool causes_kd = (atk.attack_height == 1 && atk.move_tier == 3) || (atk.move_tier == 5);
-                int dealt = def.take_hit(af->damage, guarded, atk.move_tier, atk.combo_count + 1,
+                int dealt = def.take_hit(eff_dmg, guarded, atk.move_tier, atk.combo_count + 1,
                                          is_counter, causes_kd, atk.x, sounds, fx, infinite_hp);
                 atk.add_power(guarded ? 70 : 120);
 
@@ -2661,8 +2710,8 @@ int main(int argc, char* argv[]) {
             if (to_lower_str(kGridRoster[gs]) == to_lower_str(roster[idx1].name)) gslot1 = gs;
             if (to_lower_str(kGridRoster[gs]) == to_lower_str(roster[idx2].name)) gslot2 = gs;
         }
-        p1.load_character(ren, roster[idx1], idx1, gslot1, audio_ok, p1_col);
-        p2.load_character(ren, roster[idx2], idx2, gslot2, audio_ok, p2_col);
+        p1.load_character(ren, roster[idx1], idx1, gslot1, audio_ok, p1_col, &fx.shared_palette);
+        p2.load_character(ren, roster[idx2], idx2, gslot2, audio_ok, p2_col, &fx.shared_palette);
         p2.mirror_tint = (idx1 == idx2 && p1_col.slot == p2_col.slot && !p1_col.edit_mode && !p2_col.edit_mode);
         p1_wins = 0; p2_wins = 0; round_num = 1; super_freeze = 0;
         cam_x = 160.0f; cam_y = 240.0f;

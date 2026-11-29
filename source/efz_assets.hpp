@@ -82,7 +82,8 @@ bool load_raw_dat(const std::string& path, RawImage& out, bool flip_y = true,
 // rle_thresh: 0x80 (128) for character .dat, 81 for SYSTEM/EFFECT/effect.dat
 bool load_sprite_dat(const std::string& path, SpritePack& out, int color_slot = 0,
                      const std::vector<ColorRGBA>* custom_pal = nullptr,
-                     uint8_t rle_thresh = 0x80);
+                     uint8_t rle_thresh = 0x80,
+                     const std::vector<ColorRGBA>* effect_pal = nullptr);
 
 bool load_pat(const std::string& path, PatFile& out);
 

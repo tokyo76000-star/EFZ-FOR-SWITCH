@@ -213,7 +213,8 @@ bool load_raw_dat(const std::string& path, RawImage& out, bool flip_y, bool tran
 }
 
 bool load_sprite_dat(const std::string& path, SpritePack& out, int color_slot,
-                     const std::vector<ColorRGBA>* custom_pal, uint8_t rle_thresh) {
+                     const std::vector<ColorRGBA>* custom_pal, uint8_t rle_thresh,
+                     const std::vector<ColorRGBA>* effect_pal) {
     std::vector<uint8_t> data;
     if (!read_file_bytes(path, data) || data.size() < 5) return false;
 
@@ -240,9 +241,18 @@ bool load_sprite_dat(const std::string& path, SpritePack& out, int color_slot,
         }
     }
 
+    // EFZ 256-color shared skill/effect palette: character sprites with indices 40..119
+    // reference SYSTEM/EFFECT/effect.dat's 80-color palette (not alternate costume slots!).
+    if (effect_pal && !effect_pal->empty()) {
+        size_t en = std::min<size_t>(80, effect_pal->size());
+        for (size_t i = 0; i < en; ++i) {
+            out.palette[40 + i] = (*effect_pal)[i];
+        }
+    }
+
     uint32_t pal32[256] = {};
     for (size_t i = 0; i < 256; ++i) {
-        pal32[i] = pack_rgba32(out.palette[i].r, out.palette[i].g, out.palette[i].b, 255);
+        pal32[i] = pack_rgba32(out.palette[i].r, out.palette[i].g, out.palette[i].b, out.palette[i].a);
     }
 
     out.sprites.clear();
@@ -283,6 +293,8 @@ bool load_sprite_dat(const std::string& path, SpritePack& out, int color_slot,
         if (!resolved_transparent_key && !decoded.empty()) {
             resolved_transparent_key = true;
             uint8_t bg_idx = (rle_thresh == 81) ? 0 : decoded[0];
+            // Ensure unused entries beyond n_pal are transparent black
+            for (size_t i = n_pal; i < 256; ++i) { out.palette[i] = ColorRGBA{0,0,0,0}; pal32[i] = 0; }
             const ColorRGBA key_bg = out.palette[bg_idx];
             for (size_t i = 0; i < n_pal; ++i) {
                 if (i == bg_idx || color_close(out.palette[i], key_bg, 2)) {
