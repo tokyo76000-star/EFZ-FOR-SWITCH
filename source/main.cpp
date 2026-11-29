@@ -476,7 +476,8 @@ struct EffectSystem {
             if (main_frame >= static_cast<int32_t>(anim->frames.size())) {
                 if (seq_stage == 0) {
                     // ROUND X -> GET READY? part 1 + hollow sweep (pat 6) + cyan band (pat 18) + subtitle (pat 27)
-                                        seq_stage = 1;
+                    sounds.play(sounds.se_ready);
+                    seq_stage = 1;
                     main_pat_id = 22; main_frame = 0; main_timer = 0;
                     sub_pat_id = -1;
                     fx_pat_id = 6; fx_frame = 0; fx_timer = 0;
@@ -1012,12 +1013,15 @@ struct Fighter {
         return (hx < 0) ? 4 : ((hx > 0) ? 6 : 5);
     }
 
-    bool match_motion(const int* seq, int len) const {
-        // Walk backwards from most recent buffered direction
+    bool match_motion(const int* seq, int len, int max_end_age = 6, int max_window = 14) const {
+        // Strict EFZ motion matcher: final direction must be fresh (<= max_end_age frames)
+        // and the full sequence must complete within max_window frames in exact order.
         int s = len - 1;
-        for (int age = 0; age < kBufLen && s >= 0; ++age) {
+        int lim = std::min(kBufLen, max_window);
+        for (int age = 0; age < lim && s >= 0; ++age) {
             int idx = (dir_buf_head - 1 - age + kBufLen * 2) % kBufLen;
             int d = dir_buf[idx];
+            if (s == len - 1 && age > max_end_age) return false;
             if (d == seq[s]) {
                 s--;
             }
@@ -1075,8 +1079,8 @@ struct Fighter {
                 return final_dmg;
             }
             stun_frames = (atk_tier >= 3) ? 14 : 10;
-            int32_t gpat = !grounded ? (profile ? profile->p_guard_air : 68)
-                                     : (profile ? profile->p_guard_hi : 68);
+            int32_t gpat = !grounded ? (profile ? profile->p_guard_air : 152)
+                                     : (profile ? profile->p_guard_hi : 150);
             set_pattern_by_id(gpat, true);
             sounds.play(sounds.se_guard);
             return final_dmg;
@@ -1147,6 +1151,7 @@ struct Fighter {
             last_tap_dir = -1;
             last_tap_age = 0;
         }
+        bool up_edge_now = in.up && !prev_up;
         prev_fwd = cur_fwd;
         prev_back = cur_back;
         prev_up = in.up;
@@ -1162,11 +1167,11 @@ struct Fighter {
             static constexpr int kDP[3]    = {6, 2, 3};
             static constexpr int kDD[3]    = {2, 5, 2};
             static constexpr int kDQCF[5]  = {2, 3, 6, 2, 6};
-            bool m_qcf  = match_motion(kQCF, 3);
-            bool m_qcb  = match_motion(kQCB, 3);
-            bool m_dp   = match_motion(kDP, 3);
-            bool m_dd   = match_motion(kDD, 3);
-            bool m_dqcf = match_motion(kDQCF, 5);
+            bool m_qcf  = match_motion(kQCF, 3, 5, 13);
+            bool m_qcb  = match_motion(kQCB, 3, 5, 13);
+            bool m_dp   = (np == 3 || np == 6) && match_motion(kDP, 3, 4, 12);
+            bool m_dd   = (np == 2) && match_motion(kDD, 3, 4, 12);
+            bool m_dqcf = match_motion(kDQCF, 5, 6, 16);
 
             int wanted_tier = 0;
             int32_t atk_id = 200;
@@ -1187,7 +1192,7 @@ struct Fighter {
                 wanted_tier = 5;
                 atk_id = (m_qcb || cur_back) ? profile->sup2 : profile->sup1;
                 voice_slot = 4;
-                launch_vx = facing_right ? 3.6f : -3.6f;
+                launch_vx = 0.0f;
                 spawn_kind = 5;
             } else if (!grounded && (m_qcf || m_qcb || in.btn_sp)) {
                 // Air Special!
@@ -1200,9 +1205,7 @@ struct Fighter {
                 wanted_tier = 4;
                 atk_id = pick_lmh(profile->dp_l, profile->dp_m, profile->dp_h);
                 voice_slot = 3;
-                launch_vx = facing_right ? 3.4f : -3.4f;
-                vy = -7.8f;
-                grounded = false;
+                launch_vx = facing_right ? 1.6f : -1.6f;
                 spawn_kind = 3;
             } else if (grounded && (m_dd || (in.btn_sp && in.down))) {
                 wanted_tier = 4;
@@ -1214,28 +1217,33 @@ struct Fighter {
                 wanted_tier = 4;
                 atk_id = pick_lmh(profile->qcb_l, profile->qcb_m, profile->qcb_h);
                 voice_slot = 3;
-                launch_vx = facing_right ? 2.2f : -2.2f;
+                launch_vx = 0.0f;
                 spawn_kind = 2;
             } else if (grounded && (m_qcf || (in.btn_sp && cur_fwd) || in.btn_sp)) {
                 wanted_tier = 4;
                 atk_id = pick_lmh(profile->qcf_l, profile->qcf_m, profile->qcf_h);
                 voice_slot = 3;
-                launch_vx = facing_right ? 2.4f : -2.4f;
+                launch_vx = 0.0f;
                 spawn_kind = 1;
             } else if (!grounded) {
-                // Aerial Normals (Overhead! Must be blocked standing)
+                // Aerial Normals (EFZ.exe verified: 230/231/232, Mai: 210/211/212)
                 attack_height = 2;
                 if (in.btn_a) { wanted_tier = 1; atk_id = profile->p_ja; voice_slot = 0; }
                 else if (in.btn_b) { wanted_tier = 2; atk_id = profile->p_jb; voice_slot = 1; }
                 else { wanted_tier = 3; atk_id = profile->p_jc; voice_slot = 2; }
             } else if (in.down) {
-                // Crouching Normals (Low! Must be blocked crouching)
+                // Crouching Normals (EFZ.exe verified: 204=2A, 205=2B, 206=2C)
                 attack_height = 1;
                 if (in.btn_a) { wanted_tier = 1; atk_id = profile->p_2a; voice_slot = 0; }
                 else if (in.btn_b) { wanted_tier = 2; atk_id = profile->p_2b; voice_slot = 1; }
                 else { wanted_tier = 3; atk_id = profile->p_2c; voice_slot = 2; }
+            } else if (cur_fwd && (in.btn_a || in.btn_b || in.btn_c)) {
+                // Command Normals (EFZ.exe verified: 207=6A, 208=6B, 209=6C)
+                if (in.btn_a) { wanted_tier = 1; atk_id = 207; voice_slot = 0; }
+                else if (in.btn_b) { wanted_tier = 2; atk_id = 208; voice_slot = 1; }
+                else { wanted_tier = 3; atk_id = 209; voice_slot = 2; }
             } else {
-                // Standing Normals: 5A, 5B, 5C, 5D
+                // Standing Normals (EFZ.exe verified: 200=5A, 201=5B, 203=5C, 209=5D/6C)
                 if (in.btn_a) { wanted_tier = 1; atk_id = profile->p_5a; voice_slot = 0; }
                 else if (in.btn_b) { wanted_tier = 2; atk_id = profile->p_5b; voice_slot = 1; }
                 else if (in.btn_c) { wanted_tier = 3; atk_id = profile->p_5c; voice_slot = 2; }
@@ -1256,13 +1264,21 @@ struct Fighter {
                 sounds.play(sounds.se_swing);
             }
 
-            if (spawn_kind == 0 && wanted_tier == 3 && atk_fx_idx >= 0) {
-                spawn_kind = 6; // Heavy attack signature character effect (e.g. Nagamori red music note!)
+            bool has_exe_sub = false;
+            if (exe_rules) {
+                for (int ri = 0; ri < exe_rules->count; ++ri) {
+                    if (exe_rules->rules[ri].move_pat_id == atk_id && exe_rules->rules[ri].sub_pat_id >= 400) {
+                        has_exe_sub = true;
+                        break;
+                    }
+                }
             }
-            if (spawn_kind > 0) {
+            if (!has_exe_sub && spawn_kind > 0) {
                 pending_proj_spawn = true;
                 pending_proj_kind = spawn_kind;
                 pending_proj_delay = (spawn_kind == 5) ? 6 : 5;
+            } else {
+                pending_proj_spawn = false;
             }
             if (grounded) vx = launch_vx;
             dash_frames = 0;
@@ -1334,20 +1350,22 @@ struct Fighter {
                 if (want_fwd_dash) {
                     dash_frames = 14;
                     dash_dir = 1;
-                    set_pattern_by_id(4, false);
+                    set_pattern_by_id(profile->p_dashf, false); // EFZ.exe @ 0x40f532: 157 = Ground Fwd Dash
                     fx.spawn_spark(8, x, static_cast<float>(kGroundY) - 6.0f, facing_right);
                     sounds.play(sounds.se_dash);
                 } else if (want_back_dash) {
                     dash_frames = 12;
                     dash_dir = -1;
-                    set_pattern_by_id(5, false);
+                    set_pattern_by_id(profile->p_dashb, false); // EFZ.exe @ 0x40f56c: 158 = Ground Back Dash
                     fx.spawn_spark(8, x, static_cast<float>(kGroundY) - 6.0f, !facing_right);
                     sounds.play(sounds.se_dash);
                 } else if (in.up) {
                     vy = profile->jump_vy;
                     vx = in.right ? profile->walk_fwd : (in.left ? -profile->walk_fwd : 0.0f);
                     grounded = false;
-                    set_pattern_by_id(profile->p_jump, false);
+                    // EFZ.exe @ 0x40e8fd..0x40e971: 4 = Neutral Jump, 5 = Fwd Jump, 6 = Back Jump
+                    int32_t jpat = cur_fwd ? 5 : (cur_back ? 6 : 4);
+                    set_pattern_by_id(jpat, false);
                     sounds.play(sounds.se_jump);
                 } else if (in.down) {
                     vx = 0.0f;
@@ -1363,20 +1381,23 @@ struct Fighter {
                     set_pattern_by_id(profile->p_idle, false);
                 }
             } else if (!grounded) {
-                // Mid-air Double Jump & Air Dash (once per jump, authentic EFZ air mobility!)
-                bool up_edge = in.up && !prev_up;
+                // Mid-air Double Jump (14/15/16) & Air Dash (165/166), once per jump
                 if (!air_dash_used && (dbl_fwd || dbl_back || in.btn_dash)) {
                     air_dash_used = true;
                     dash_frames = 11;
                     dash_dir = (dbl_back || (in.btn_dash && cur_back)) ? -1 : 1;
                     vy = -1.2f;
-                    set_pattern_by_id(profile->p_airdash, false);
+                    // EFZ.exe @ 0x4249c6/0x424b4d: 165 = Air Fwd Dash, 166 = Air Back Dash
+                    set_pattern_by_id(dash_dir > 0 ? 165 : 166, false);
                     fx.spawn_spark(8, x, y - 40.0f, facing_right);
                     sounds.play(sounds.se_dash);
-                } else if (!double_jump_used && up_edge && vy > -5.0f) {
+                } else if (!double_jump_used && up_edge_now && vy > -5.0f) {
                     double_jump_used = true;
                     vy = profile->jump_vy * 0.90f;
                     vx = in.right ? profile->walk_fwd : (in.left ? -profile->walk_fwd : vx * 0.6f);
+                    // EFZ.exe @ 0x41b732..0x41b770: 14/15/16 = Double Jump Neutral/Fwd/Back
+                    int32_t djpat = cur_fwd ? 15 : (cur_back ? 16 : 14);
+                    set_pattern_by_id(djpat, false);
                     fx.spawn_spark(8, x, y - 16.0f, facing_right);
                     sounds.play(sounds.se_jump);
                 }
@@ -1551,10 +1572,11 @@ struct Fighter {
                                 if (cur_pid < 250) {
                                     spawn_sub_entity(sp_idx, sx, sy, 0.0f, 0.0f, 0, 20, 0, true, false);
                                 } else {
-                                    float svx = has_hb ? (dir * (cur_pid >= 300 ? 7.2f : 5.8f)) : 0.0f;
+                                    bool is_proj = has_hb && (sp_anim.frames.size() <= 10);
+                                    float svx = is_proj ? (dir * (cur_pid >= 300 ? 6.4f : 5.2f)) : 0.0f;
                                     int hits  = has_hb ? (cur_pid >= 300 ? 3 : 1) : 0;
-                                    int life  = has_hb ? 70 : 28;
-                                    spawn_sub_entity(sp_idx, sx, sy, svx, 0.0f, hits, life, max_d, !has_hb, has_hb && sp_anim.frames.size() <= 8);
+                                    int life  = is_proj ? 65 : 28;
+                                    spawn_sub_entity(sp_idx, sx, sy, svx, 0.0f, hits, life, max_d, !has_hb, is_proj);
                                 }
                                 spawned_sub_this_frame = true;
                                 pending_proj_spawn = false;
@@ -2291,7 +2313,10 @@ int main(int argc, char* argv[]) {
         ren, efz::resolve_path_ci(data_root, "SYSTEM/config_ob.dat"), true, true, 0, 0, 0, true);
     SDL_Texture* tex_win_portrait = nullptr;
     SDL_Texture* tex_stfr = load_ui_dat(ren, efz::resolve_path_ci(data_root, "SYSTEM/stfr.dat"), true, false);
-    int arcade_stage = 1;
+    int arcade_stage = 1;               // EFZ.exe @ 0x7720dd: 8 stages total (1..6 normal, 7 mid-boss, 8 final boss)
+    int arcade_ladder[8] = {};          // 8 distinct non-repeating roster indices
+    int arcade_stages[8] = {};          // 8 stage indices (Stage 7=bg17, Stage 8=bg22)
+    bool arcade_ladder_ready = false;
     float stfr_scroll = 0.0f;
     EffectSystem fx;
     fx.load(ren, data_root);
@@ -2389,14 +2414,56 @@ int main(int argc, char* argv[]) {
             return (idx >= 0) ? idx : 0;
         };
 
+        int idx1 = resolve_slot(slot1);
+        int idx2 = resolve_slot(slot2);
+
+        if (mode == GameMode::Arcade && roster.size() >= 2) {
+            if (!arcade_ladder_ready) {
+                int boss_final = find_roster_index_by_name(roster, "kanna");
+                int boss_mid   = find_roster_index_by_name(roster, "mizukab");
+                int boss_alt   = find_roster_index_by_name(roster, "exnanase");
+                if (boss_final < 0 || boss_final == idx1) boss_final = (boss_mid >= 0 && boss_mid != idx1) ? boss_mid : ((idx1 + 1) % static_cast<int>(roster.size()));
+                if (boss_mid < 0 || boss_mid == idx1 || boss_mid == boss_final) boss_mid = (boss_alt >= 0 && boss_alt != idx1 && boss_alt != boss_final) ? boss_alt : ((boss_final + 1) % static_cast<int>(roster.size()));
+
+                std::vector<int> pool;
+                for (int ri = 0; ri < static_cast<int>(roster.size()); ++ri) {
+                    if (ri != idx1 && ri != boss_mid && ri != boss_final) pool.push_back(ri);
+                }
+                for (int i = static_cast<int>(pool.size()) - 1; i > 0; --i) {
+                    int j = std::rand() % (i + 1);
+                    std::swap(pool[static_cast<size_t>(i)], pool[static_cast<size_t>(j)]);
+                }
+                for (int s = 0; s < 6; ++s) {
+                    arcade_ladder[s] = pool.empty() ? ((idx1 + s + 1) % static_cast<int>(roster.size()))
+                                                    : pool[static_cast<size_t>(s) % pool.size()];
+                }
+                arcade_ladder[6] = boss_mid;   // Stage 7: Mid-Boss (Unknown / MizukaB)
+                arcade_ladder[7] = boss_final; // Stage 8: Final Boss (Kanna)
+
+                std::vector<int> spool;
+                for (int si = 0; si < 23; ++si) {
+                    if (si != 17 && si != 22) spool.push_back(si);
+                }
+                for (int i = static_cast<int>(spool.size()) - 1; i > 0; --i) {
+                    int j = std::rand() % (i + 1);
+                    std::swap(spool[static_cast<size_t>(i)], spool[static_cast<size_t>(j)]);
+                }
+                for (int s = 0; s < 6; ++s) arcade_stages[s] = spool[static_cast<size_t>(s) % spool.size()];
+                arcade_stages[6] = 17; // Mid-Boss stage (bg17 / BGM27)
+                arcade_stages[7] = 22; // Final Boss stage (bg22 / BGM32)
+                arcade_ladder_ready = true;
+            }
+            int st = std::max(0, std::min(7, arcade_stage - 1));
+            idx2 = arcade_ladder[st];
+            stage_idx = arcade_stages[st];
+            p2_col = ColorChoice{};
+        }
+
         if (bg_tex) { SDL_DestroyTexture(bg_tex); bg_tex = nullptr; }
         if (bg_b_tex) { SDL_DestroyTexture(bg_b_tex); bg_b_tex = nullptr; }
         bg_tex = load_stage_bg(ren, data_root, stage_idx, false);
         bg_b_tex = load_stage_bg(ren, data_root, stage_idx, true);
         stage_anim.load(ren, data_root, stage_idx);
-
-        int idx1 = resolve_slot(slot1);
-        int idx2 = resolve_slot(slot2);
         int gslot1 = (slot1 == 22) ? 0 : slot1;
         int gslot2 = (slot2 == 22) ? 0 : slot2;
         for (int gs = 0; gs < 24; ++gs) {
@@ -2570,11 +2637,13 @@ int main(int argc, char* argv[]) {
                     else if (title_cursor == 2) mode = GameMode::VsHuman;
                     else mode = GameMode::Practice;
                     cs_step = CharSelStep::PickP1Char;
+                    arcade_stage = 1;
+                    arcade_ladder_ready = false;
                     p1_col = ColorChoice{};
                     p2_col = ColorChoice{};
                     if (p1_portrait_tex) { SDL_DestroyTexture(p1_portrait_tex); p1_portrait_tex = nullptr; }
                     if (p2_portrait_tex) { SDL_DestroyTexture(p2_portrait_tex); p2_portrait_tex = nullptr; }
-                    if (audio_ok) sounds.play_bgm(1, true); // EFZ.exe @ 0x759bd4: Memorial CharSel BGM01.WAV!
+                    if (audio_ok) sounds.play_bgm(mode == GameMode::Arcade ? 0 : 1, true); // EFZ.exe @ 0x759b97: Arcade=BGM00, VS/Train=BGM01
                     state = AppState::CharSelect;
                 }
             }
@@ -2687,22 +2756,23 @@ int main(int argc, char* argv[]) {
                 sounds.play(sounds.se_confirm);
                 if (mode == GameMode::Arcade && last_winner_side == 1) {
                     arcade_stage++;
-                    if (arcade_stage > 8 && tex_stfr) {
+                    if (arcade_stage > 8) {
                         arcade_stage = 1;
+                        arcade_ladder_ready = false;
                         stfr_scroll = 0.0f;
-                        if (audio_ok) sounds.play_bgm(5, false);
-                        state = AppState::StaffRoll;
+                        if (audio_ok) sounds.play_bgm(5, false); // EFZ.exe @ 0x775a17: Staff Roll BGM05.WAV
+                        state = tex_stfr ? AppState::StaffRoll : AppState::Title;
                         continue;
                     }
-                    cs_p2_slot = 22; // Next random Arcade opponent!
-                    stage_idx = std::rand() % 23;
                 }
                 start_battle_from_slots(cs_p1_slot, cs_p2_slot);
                 continue;
             }
             if (menu_cancel || btn_plus) {
                 sounds.play(sounds.se_cancel);
-                if (audio_ok) sounds.play_bgm(1, true);
+                if (audio_ok) sounds.play_bgm(mode == GameMode::Arcade ? 0 : 1, true);
+                arcade_stage = 1;
+                arcade_ladder_ready = false;
                 cs_step = CharSelStep::PickP1Char;
                 state = AppState::CharSelect;
                 continue;
@@ -3033,7 +3103,7 @@ int main(int argc, char* argv[]) {
             cs_step = CharSelStep::PickP1Char;
             if (p1_portrait_tex) { SDL_DestroyTexture(p1_portrait_tex); p1_portrait_tex = nullptr; }
             if (p2_portrait_tex) { SDL_DestroyTexture(p2_portrait_tex); p2_portrait_tex = nullptr; }
-            if (audio_ok) sounds.play_bgm(1, true);
+            if (audio_ok) sounds.play_bgm(mode == GameMode::Arcade ? 0 : 1, true);
             state = AppState::CharSelect;
             continue;
         }
@@ -3070,14 +3140,12 @@ int main(int argc, char* argv[]) {
                 if (match_over) {
                     last_winner_side = (p1_wins >= p2_wins) ? 1 : 2;
                     const Fighter& wf = (last_winner_side == 1) ? p1 : p2;
+                    const ColorChoice& wcol = (last_winner_side == 1) ? p1_col : p2_col;
                     if (tex_win_portrait) { SDL_DestroyTexture(tex_win_portrait); tex_win_portrait = nullptr; }
-                    std::string wrel = "SYSTEM/" + wf.char_name + "/00.dat";
-                    tex_win_portrait = load_ui_dat(ren, efz::resolve_path_ci(data_root, wrel), true, true, 0, 120, 141, true);
-                    if (!tex_win_portrait) {
-                        std::string wrel2 = "SYSTEM/" + wf.char_name + "/" + wf.char_name + ".dat";
-                        tex_win_portrait = load_ui_dat(ren, efz::resolve_path_ci(data_root, wrel2), true, true, 0, 120, 141, true);
-                    }
-                    if (audio_ok) sounds.play_bgm(2, false); // Victory fanfare BGM02.WAV
+                    // Load authentic full-size winner portrait (SYSTEM/<CHAR>/<CHAR>.dat) with chosen palette!
+                    tex_win_portrait = load_colored_portrait(ren, data_root, wf.char_name, wcol);
+                    int win_bgm = (mode == GameMode::Arcade && last_winner_side == 1 && arcade_stage == 8) ? 4 : 2;
+                    if (audio_ok) sounds.play_bgm(win_bgm, false); // EFZ.exe: BGM02 Victory / BGM04 Final Boss Clear
                     state = AppState::Result;
                     continue;
                 } else {
