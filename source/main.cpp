@@ -1,6 +1,7 @@
 #include "efz_assets.hpp"
 #include "efz_chardata.hpp"
 #include "efz_exemoves.hpp"
+#include "efz_exedata.hpp"
 
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_mixer.h>
@@ -681,6 +682,8 @@ struct Fighter {
     const efz::ExeCharRuleTable* exe_rules = nullptr;
     int32_t last_rule_pat_id = -1;
     int32_t last_rule_frame  = -1;
+    int32_t last_eff_pat_id = -1;
+    int chain_depth = 0;
     int max_hp = kMaxHP;
     int hp = kMaxHP;
     float display_hp = static_cast<float>(kMaxHP);
@@ -1079,8 +1082,12 @@ struct Fighter {
                 return final_dmg;
             }
             stun_frames = (atk_tier >= 3) ? 14 : 10;
+            int32_t cur_id = (pat_idx >= 0 && static_cast<size_t>(pat_idx) < pat.patterns.size())
+                                 ? pat.patterns[static_cast<size_t>(pat_idx)].id : 0;
+            bool is_crouching_now = (cur_id == 3 || cur_id == 8 || cur_id == 151);
             int32_t gpat = !grounded ? (profile ? profile->p_guard_air : 152)
-                                     : (profile ? profile->p_guard_hi : 150);
+                                     : (is_crouching_now ? (profile ? profile->p_guard_lo : 151)
+                                                         : (profile ? profile->p_guard_hi : 150));
             set_pattern_by_id(gpat, true);
             sounds.play(sounds.se_guard);
             return final_dmg;
@@ -1280,7 +1287,20 @@ struct Fighter {
             } else {
                 pending_proj_spawn = false;
             }
-            if (grounded) vx = launch_vx;
+            const efz::ExeMoveData* emd = efz::find_exe_move_data(to_lower_str(char_name), atk_id);
+            if (emd) {
+                float dir = facing_right ? 1.0f : -1.0f;
+                if (emd->vx != 0.0f) vx = dir * emd->vx;
+                else if (grounded) vx = launch_vx;
+                if (emd->vy < -1.5f && grounded) {
+                    vy = emd->vy;
+                    grounded = false;
+                }
+            } else if (grounded) {
+                vx = launch_vx;
+            }
+            chain_depth = 0;
+            last_eff_pat_id = -1;
             dash_frames = 0;
             move_tier = wanted_tier;
             set_pattern_by_index(find_attack_pattern(atk_id), true);
@@ -1498,7 +1518,10 @@ struct Fighter {
                 }
             }
             if (dead) {
-                if (e.pat_idx == crow_dive_idx) crow_diving = false;
+                if (e.pat_idx == crow_dive_idx || companion_mode == 2) {
+                    crow_diving = false;
+                    if (companion_mode == 2) { crow_x = e.x; crow_y = static_cast<float>(kGroundY); }
+                }
                 sub_entities.erase(sub_entities.begin() + static_cast<std::ptrdiff_t>(i));
             } else {
                 ++i;
@@ -1571,6 +1594,16 @@ struct Fighter {
                                 float sy = y - static_cast<float>(rule.dy * kScale);
                                 if (cur_pid < 250) {
                                     spawn_sub_entity(sp_idx, sx, sy, 0.0f, 0.0f, 0, 20, 0, true, false);
+                                } else if (companion_mode == 2 && rule.sub_pat_id >= 404 && rule.sub_pat_id <= 468) {
+                                    // Minagi puppet Michiru launches directly from her standing position on the ground!
+                                    bool is_aa = (rule.sub_pat_id >= 410 && rule.sub_pat_id <= 412);
+                                    float mvx = dir * (cur_pid >= 300 ? 6.2f : (is_aa ? 3.8f : 5.4f));
+                                    float mvy = is_aa ? -4.2f : 0.0f;
+                                    int hits  = (cur_pid >= 300 || rule.sub_pat_id == 413) ? 4 : 2;
+                                    int life  = 70;
+                                    spawn_sub_entity(sp_idx, crow_x, static_cast<float>(kGroundY), mvx, mvy, hits, life, std::max(30, max_d), false, false);
+                                    if (is_aa && !sub_entities.empty()) sub_entities.back().gravity = 0.24f;
+                                    crow_diving = true;
                                 } else {
                                     bool is_proj = has_hb && (sp_anim.frames.size() <= 24);
                                     float svx = is_proj ? (dir * (cur_pid >= 300 ? 6.4f : 5.2f)) : 0.0f;
@@ -1589,6 +1622,23 @@ struct Fighter {
 
         const auto& anim = pat.patterns[static_cast<size_t>(pat_idx)];
         if (anim.frames.empty()) return;
+
+        // Fire exact EFZ.exe 0x407100 global effect.pat overlay & SE for this move!
+        if (anim.id >= 200 && anim.id != last_eff_pat_id) {
+            if (const efz::ExeMoveData* emd = efz::find_exe_move_data(to_lower_str(char_name), anim.id)) {
+                if (frame_idx >= emd->eff_frame) {
+                    last_eff_pat_id = anim.id;
+                    if (emd->eff_pat_id >= 0) {
+                        float dir = facing_right ? 1.0f : -1.0f;
+                        fx.spawn_spark(emd->eff_pat_id, x + dir * 24.0f, y - 78.0f, facing_right);
+                    }
+                    if (emd->se_id >= 0) {
+                        sounds.play_id(emd->se_id);
+                    }
+                }
+            }
+        }
+
         const auto& f = anim.frames[static_cast<size_t>(frame_idx)];
         int32_t dur = std::max<int32_t>(1, f.duration);
         frame_timer++;
@@ -1599,9 +1649,25 @@ struct Fighter {
                 if (stun_frames > 0) {
                     frame_idx = static_cast<int32_t>(anim.frames.size()) - 1;
                 } else if (action_locked) {
-                    action_locked = false;
-                    move_tier = 0;
-                    set_pattern_by_id(grounded ? 0 : 9, false);
+                    const efz::ExeMoveData* emd = efz::find_exe_move_data(to_lower_str(char_name), anim.id);
+                    if (emd && emd->next_pat_id >= 200 && chain_depth < 3 &&
+                        find_pattern_index(emd->next_pat_id) >= 0) {
+                        // Seamless EFZ.exe multi-phase move follow-up (e.g. startup -> strike -> finish)!
+                        chain_depth++;
+                        last_eff_pat_id = -1;
+                        move_has_hit = false;
+                        if (const efz::ExeMoveData* nemd = efz::find_exe_move_data(to_lower_str(char_name), emd->next_pat_id)) {
+                            float dir = facing_right ? 1.0f : -1.0f;
+                            if (nemd->vx != 0.0f) vx = dir * nemd->vx;
+                            if (nemd->vy < -1.5f && grounded) { vy = nemd->vy; grounded = false; }
+                        }
+                        set_pattern_by_id(emd->next_pat_id, true);
+                    } else {
+                        chain_depth = 0;
+                        action_locked = false;
+                        move_tier = 0;
+                        set_pattern_by_id(grounded ? 0 : 9, false);
+                    }
                 } else {
                     frame_idx = 0;
                 }
@@ -2673,7 +2739,7 @@ int main(int argc, char* argv[]) {
                     p2_col = ColorChoice{};
                     if (p1_portrait_tex) { SDL_DestroyTexture(p1_portrait_tex); p1_portrait_tex = nullptr; }
                     if (p2_portrait_tex) { SDL_DestroyTexture(p2_portrait_tex); p2_portrait_tex = nullptr; }
-                    if (audio_ok) sounds.play_bgm(mode == GameMode::Arcade ? 0 : 1, true); // EFZ.exe @ 0x759b97: Arcade=BGM00, VS/Train=BGM01
+                    if (audio_ok) sounds.play_bgm(0, true); // All CharSelect modes (Arcade/VsCpu/Vs2P/Practice) -> BGM00.WAV
                     state = AppState::CharSelect;
                 }
             }
@@ -2800,7 +2866,7 @@ int main(int argc, char* argv[]) {
             }
             if (menu_cancel || btn_plus) {
                 sounds.play(sounds.se_cancel);
-                if (audio_ok) sounds.play_bgm(mode == GameMode::Arcade ? 0 : 1, true);
+                if (audio_ok) sounds.play_bgm(0, true);
                 arcade_stage = 1;
                 arcade_ladder_ready = false;
                 cs_step = CharSelStep::PickP1Char;
@@ -3138,7 +3204,7 @@ int main(int argc, char* argv[]) {
             cs_step = CharSelStep::PickP1Char;
             if (p1_portrait_tex) { SDL_DestroyTexture(p1_portrait_tex); p1_portrait_tex = nullptr; }
             if (p2_portrait_tex) { SDL_DestroyTexture(p2_portrait_tex); p2_portrait_tex = nullptr; }
-            if (audio_ok) sounds.play_bgm(mode == GameMode::Arcade ? 0 : 1, true);
+            if (audio_ok) sounds.play_bgm(0, true);
             state = AppState::CharSelect;
             continue;
         }
@@ -3167,6 +3233,13 @@ int main(int argc, char* argv[]) {
                 else if (p2.hp <= 0 && p1.hp > 0) p1_wins++;
                 fx.start_ko(dbl);
                 sounds.play(sounds.se_down);
+                if (!dbl) {
+                    Fighter& winner = (p2.hp <= 0) ? p1 : p2;
+                    if (winner.grounded && winner.hp > 0) {
+                        int32_t vpat = (winner.find_pattern_index(180) >= 0) ? 180 : 171;
+                        winner.set_pattern_by_id(vpat, true);
+                    }
+                }
             }
             ko_timer++;
             if (ko_timer > 130) {
