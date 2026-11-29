@@ -688,6 +688,9 @@ struct Fighter {
     int hp = kMaxHP;
     float display_hp = static_cast<float>(kMaxHP);
     int power = 0;       // 0..3000 (Lv.0 .. Lv.3)
+    int rf_gauge = 0;    // 0..1000 (Reinforce / IC gauge)
+    int rf_cycle = 0;    // 0=Dark Blue, 1=Red, 2=Light Blue
+    int max_stun_frames = 1;
     int guard_gauge = 1000; // 0..1000 (Guard Crush at 0!)
     int attack_height = 0;  // 0=Mid, 1=Low (must crouch-block), 2=Overhead (must stand-block)
     bool air_dash_used = false;
@@ -880,6 +883,8 @@ struct Fighter {
         hp = max_hp;
         display_hp = static_cast<float>(max_hp);
         guard_gauge = 1000;
+        if (reset_power) { rf_gauge = 0; rf_cycle = 0; }
+        max_stun_frames = 1;
         attack_height = 0;
         air_dash_used = false;
         double_jump_used = false;
@@ -1034,6 +1039,13 @@ struct Fighter {
 
     void add_power(int delta) {
         power = std::max(0, std::min(3000, power + delta));
+        if (delta > 0) {
+            rf_gauge += (delta * 7) / 4;
+            while (rf_gauge >= 1000) {
+                rf_gauge -= 1000;
+                rf_cycle = (rf_cycle + 1) % 3;
+            }
+        }
     }
 
     int take_hit(int dmg, bool guarded, int atk_tier, int attacker_combo, bool is_counter,
@@ -1097,6 +1109,7 @@ struct Fighter {
         int decay = std::min(8, std::max(0, attacker_combo - 2) * 2);
         int base_stun = (atk_tier >= 4) ? 23 : ((atk_tier == 3) ? 20 : 15);
         stun_frames = std::max(8, base_stun - decay + (is_counter ? 4 : 0));
+        max_stun_frames = std::max(1, stun_frames);
 
         if (causes_kd || !grounded || atk_tier == 5) {
             knocked_down = causes_kd || (atk_tier == 5);
@@ -1308,13 +1321,15 @@ struct Fighter {
             return true;
         };
 
-        // Instant Charge (IC) cancel: L + R with >= 1000 power cancels recovery/pressure with blue burst!
-        if (!round_over && in.btn_dash && in.btn_sp && power >= 1000 && hp > 0 && stun_frames == 0) {
-            power -= 1000;
+        // Instant Charge (IC) cancel: L + R using Red/Blue RF gauge (or 1000 SP fallback)
+        if (!round_over && in.btn_dash && in.btn_sp && (rf_cycle >= 1 || power >= 1000) && hp > 0 && stun_frames == 0 && action_locked) {
+            bool blue_ic = (rf_cycle == 2);
+            if (rf_cycle >= 1) { rf_gauge = 0; rf_cycle = 0; }
+            else { power -= 1000; }
             action_locked = false;
             move_tier = 0;
             dash_frames = 0;
-            fx.spawn_spark(0, x, y - 80.0f, facing_right);
+            fx.spawn_spark(blue_ic ? 1 : 0, x, y - 80.0f, facing_right);
             fx.spawn_spark(8, x, static_cast<float>(kGroundY) - 6.0f, facing_right);
             sounds.play(sounds.se_special ? sounds.se_special : sounds.se_confirm);
             set_pattern_by_id(grounded ? 0 : 9, false);
@@ -2088,6 +2103,50 @@ bool check_attack_hit(Fighter& atk, Fighter& def, const InputState& def_in,
     return false;
 }
 
+void draw_mini_text(SDL_Renderer* ren, const char* txt, int x, int y, int sc, Uint8 r, Uint8 g, Uint8 b) {
+    auto glyph = [](char ch) -> uint16_t {
+        switch (ch) {
+            case '0': return 0x7B6F; case '1': return 0x2492; case '2': return 0x73E7; case '3': return 0x73CF;
+            case '4': return 0x5BC9; case '5': return 0x79CF; case '6': return 0x79EF; case '7': return 0x7249;
+            case '8': return 0x7BEF; case '9': return 0x7BC9; case '.': return 0x0002; case '%': return 0x52A5;
+            case 'A': return 0x2BED; case 'B': return 0x7AEF; case 'C': return 0x7927; case 'D': return 0x6B6E;
+            case 'E': return 0x79E7; case 'F': return 0x79E4; case 'G': return 0x796F; case 'H': return 0x5BED;
+            case 'I': return 0x7497; case 'J': return 0x126F; case 'K': return 0x5BAD; case 'L': return 0x4927;
+            case 'M': return 0x5FED; case 'N': return 0x5F6D; case 'O': return 0x7B6F; case 'P': return 0x7BC4;
+            case 'Q': return 0x7B6B; case 'R': return 0x7BED; case 'S': return 0x79CF; case 'T': return 0x7492;
+            case 'U': return 0x5B6F; case 'V': return 0x5B6A; case 'W': return 0x5F7D; case 'X': return 0x5AAD;
+            case 'Y': return 0x5ACA; case 'Z': return 0x72A7; case ' ': return 0x0000;
+            default:  return 0x0000;
+        }
+    };
+    SDL_SetRenderDrawColor(ren, 10, 12, 20, 230);
+    for (int i = 0; txt[i]; ++i) {
+        char ch = (txt[i] >= 'a' && txt[i] <= 'z') ? static_cast<char>(txt[i] - 32) : txt[i];
+        uint16_t bits = glyph(ch);
+        for (int row = 0; row < 5; ++row) {
+            for (int col = 0; col < 3; ++col) {
+                if (bits & (1 << ((4 - row) * 3 + (2 - col)))) {
+                    SDL_Rect sh{x + i * 4 * sc + col * sc + 1, y + row * sc + 1, sc, sc};
+                    SDL_RenderFillRect(ren, &sh);
+                }
+            }
+        }
+    }
+    SDL_SetRenderDrawColor(ren, r, g, b, 255);
+    for (int i = 0; txt[i]; ++i) {
+        char ch = (txt[i] >= 'a' && txt[i] <= 'z') ? static_cast<char>(txt[i] - 32) : txt[i];
+        uint16_t bits = glyph(ch);
+        for (int row = 0; row < 5; ++row) {
+            for (int col = 0; col < 3; ++col) {
+                if (bits & (1 << ((4 - row) * 3 + (2 - col)))) {
+                    SDL_Rect px{x + i * 4 * sc + col * sc, y + row * sc, sc, sc};
+                    SDL_RenderFillRect(ren, &px);
+                }
+            }
+        }
+    }
+}
+
 void draw_hud(SDL_Renderer* ren, SDL_Texture* tex_obj, SDL_Texture* tex_csel_ob,
               const Fighter& p1, const Fighter& p2, int p1_wins, int p2_wins, int cur_fps) {
     // 1. Small 1P & 2P corner portraits behind top metal frame (cropped cleanly from chr_sel_ob.dat)
@@ -2139,6 +2198,10 @@ void draw_hud(SDL_Renderer* ren, SDL_Texture* tex_obj, SDL_Texture* tex_csel_ob,
             SDL_Rect dst_hp{p1_x + (bar_w - cur_w), bar_y, cur_w, bar_h};
             SDL_RenderCopy(ren, tex_obj, &src_hp, &dst_hp);
         }
+        // Final Memory 1/3 HP zone marker (left-to-center bar: inner 1/3 near center)
+        SDL_SetRenderDrawColor(ren, 20, 10, 15, 160);
+        SDL_Rect fm_mark{p1_x + bar_w - bar_w / 3, bar_y, 2, bar_h};
+        SDL_RenderFillRect(ren, &fm_mark);
     }
 
     // P2 HP (120px right half of object.dat gradient: red center -> orange outside)
@@ -2157,6 +2220,16 @@ void draw_hud(SDL_Renderer* ren, SDL_Texture* tex_obj, SDL_Texture* tex_csel_ob,
             SDL_Rect dst_hp{p2_x, bar_y, cur_w, bar_h};
             SDL_RenderCopy(ren, tex_obj, &src_hp, &dst_hp);
         }
+        // Final Memory 1/3 HP zone marker (right-to-center bar: inner 1/3 near center)
+        SDL_SetRenderDrawColor(ren, 20, 10, 15, 160);
+        SDL_Rect fm_mark{p2_x + bar_w / 3, bar_y, 2, bar_h};
+        SDL_RenderFillRect(ren, &fm_mark);
+    }
+    // Corner character names below HP bars
+    draw_mini_text(ren, p1.char_name.c_str(), 72, 54, 2, 240, 244, 255);
+    {
+        int nw = static_cast<int>(p2.char_name.size()) * 8;
+        draw_mini_text(ren, p2.char_name.c_str(), kLogicalW - 72 - nw, 54, 2, 240, 244, 255);
     }
 
     // 4. Live FPS digits inside center hex above "FPS" (object.dat y=235..243, 8px per digit)
@@ -2202,6 +2275,15 @@ void draw_hud(SDL_Renderer* ren, SDL_Texture* tex_obj, SDL_Texture* tex_csel_ob,
         SDL_Rect hit_src{30, 175, 31, 18};
         SDL_Rect hit_dst{x_cur, 124, 56, 30};
         SDL_RenderCopy(ren, tex_obj, &hit_src, &hit_dst);
+
+        // Authentic EFZ 3-line combo readout: DAMAGE + POWER %
+        char dline[32], pline[32];
+        int real_dmg = f.combo_damage * 10; // EFZ displays 10,000-scale HP damage
+        float pror = std::max(35.0f, 100.0f - static_cast<float>(std::max(0, c - 1)) * 11.0f);
+        std::snprintf(dline, sizeof(dline), "%4d DAMAGE", real_dmg);
+        std::snprintf(pline, sizeof(pline), "%4.1f POWER", pror);
+        draw_mini_text(ren, dline, base_x, 158, 2, 255, 240, 170);
+        draw_mini_text(ren, pline, base_x, 172, 2, 200, 235, 255);
     };
     draw_combo(p1, 24);
     draw_combo(p2, kLogicalW - 140);
@@ -2211,29 +2293,42 @@ void draw_hud(SDL_Renderer* ren, SDL_Texture* tex_obj, SDL_Texture* tex_csel_ob,
     SDL_Rect bot_dst{0, kLogicalH - 62, kLogicalW, 62};
     SDL_RenderCopy(ren, tex_obj, &bot_src, &bot_dst);
 
-    constexpr int sup_max_w = 204;
-    // P1 Super gauge (left -> right)
-    if (p1.power > 0) {
-        int lv = p1.power / 1000;
-        int fill_w = (p1.power >= 3000) ? sup_max_w : ((p1.power % 1000) * sup_max_w) / 1000;
-        if (lv > 0 && fill_w < 20) fill_w = sup_max_w;
-        int sy = (lv >= 1) ? 127 : 115; // Bright cyan-white when Lv.1+ Super ready!
-        int sw = std::max(1, (fill_w * 108) / sup_max_w);
-        SDL_Rect ssrc{0, sy, sw, 5};
-        SDL_Rect sdst{66, 450, fill_w, 10};
-        SDL_RenderCopy(ren, tex_obj, &ssrc, &sdst);
-    }
-    // P2 Super gauge (right -> left)
-    if (p2.power > 0) {
-        int lv = p2.power / 1000;
-        int fill_w = (p2.power >= 3000) ? sup_max_w : ((p2.power % 1000) * sup_max_w) / 1000;
-        if (lv > 0 && fill_w < 20) fill_w = sup_max_w;
-        int sy = (lv >= 1) ? 127 : 115;
-        int sw = std::max(1, (fill_w * 108) / sup_max_w);
-        SDL_Rect ssrc{216 - sw, sy, sw, 5};
-        SDL_Rect sdst{kLogicalW - 66 - fill_w, 450, fill_w, 10};
-        SDL_RenderCopy(ren, tex_obj, &ssrc, &sdst);
-    }
+    constexpr int sup_max_w = 196;
+    constexpr int rf_max_w  = 96;
+    auto draw_player_gauges = [&](const Fighter& pf, bool is_p1) {
+        int lv = std::min(3, pf.power / 1000);
+        int fill_w = (pf.power >= 3000) ? sup_max_w : ((pf.power % 1000) * sup_max_w) / 1000;
+        if (lv > 0 && fill_w < 16) fill_w = sup_max_w;
+        if (fill_w > 0) {
+            int sy = (lv >= 1) ? 127 : 115;
+            int sw = std::max(1, (fill_w * 108) / sup_max_w);
+            SDL_Rect ssrc = is_p1 ? SDL_Rect{0, sy, sw, 5} : SDL_Rect{216 - sw, sy, sw, 5};
+            SDL_Rect sdst = is_p1 ? SDL_Rect{66, 450, fill_w, 10} : SDL_Rect{kLogicalW - 66 - fill_w, 450, fill_w, 10};
+            SDL_RenderCopy(ren, tex_obj, &ssrc, &sdst);
+        }
+        // Independent inner RF / IC Gauge (Dark Blue -> Red -> Light Blue)
+        int rf_w = (pf.rf_gauge * rf_max_w) / 1000;
+        if (pf.rf_cycle > 0 && rf_w < 16) rf_w = rf_max_w;
+        if (rf_w > 0) {
+            Uint8 rr = (pf.rf_cycle == 1) ? 235 : ((pf.rf_cycle == 2) ? 70 : 30);
+            Uint8 rg = (pf.rf_cycle == 1) ? 55  : ((pf.rf_cycle == 2) ? 205 : 85);
+            Uint8 rb = (pf.rf_cycle == 1) ? 45  : ((pf.rf_cycle == 2) ? 255 : 210);
+            SDL_SetRenderDrawColor(ren, rr, rg, rb, 255);
+            SDL_Rect rdst = is_p1 ? SDL_Rect{184, 434, rf_w, 7} : SDL_Rect{kLogicalW - 184 - rf_w, 434, rf_w, 7};
+            SDL_RenderFillRect(ren, &rdst);
+        }
+        // Corner SP Level Digit inside ring (0=dim, 1=cyan, 2=orange, 3=gold)
+        if (lv > 0) {
+            char lv_str[16];
+            std::snprintf(lv_str, sizeof(lv_str), "%d", lv);
+            Uint8 lr = (lv == 1) ? 80 : 255;
+            Uint8 lg = (lv == 1) ? 215 : ((lv == 2) ? 145 : 225);
+            Uint8 lb = (lv == 1) ? 255 : ((lv == 2) ? 40  : 60);
+            draw_mini_text(ren, lv_str, is_p1 ? 26 : (kLogicalW - 40), 438, 4, lr, lg, lb);
+        }
+    };
+    draw_player_gauges(p1, true);
+    draw_player_gauges(p2, false);
 }
 
 SDL_Texture* load_stage_bg(SDL_Renderer* ren, const std::string& data_root, int stage_idx, bool b_side = false) {
@@ -3303,24 +3398,62 @@ int main(int argc, char* argv[]) {
         int cam_x_px = static_cast<int>(cam_x * 2.0f);
         int cam_y_px = static_cast<int>((cam_y - 240.0f) * 2.0f);
 
-        SDL_Texture* active_bg = (super_freeze > 0 && bg_b_tex) ? bg_b_tex : bg_tex;
-        if (active_bg) {
-            SDL_Rect bg_src{static_cast<int>(cam_x), static_cast<int>(cam_y), 320, 240};
-            SDL_Rect bg_dst{0, 0, kLogicalW, kLogicalH};
-            SDL_RenderCopy(ren, active_bg, &bg_src, &bg_dst);
-        }
-        stage_anim.render(ren, cam_x, cam_y);
-
+        bool super_active = (p1.move_tier == 5 || p2.move_tier == 5);
         if (super_freeze > 0) {
-            SDL_SetRenderDrawColor(ren, 10, 15, 45, 130);
+            // Original EFZ Super Freeze: pure black background for dramatic Super Flash
+            SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
             SDL_Rect full{0, 0, kLogicalW, kLogicalH};
             SDL_RenderFillRect(ren, &full);
+        } else {
+            SDL_Texture* active_bg = (super_active && bg_b_tex) ? bg_b_tex : bg_tex;
+            if (active_bg) {
+                SDL_Rect bg_src{static_cast<int>(cam_x), static_cast<int>(cam_y), 320, 240};
+                SDL_Rect bg_dst{0, 0, kLogicalW, kLogicalH};
+                SDL_RenderCopy(ren, active_bg, &bg_src, &bg_dst);
+            }
+            if (!super_active) stage_anim.render(ren, cam_x, cam_y);
         }
 
         p1.render(ren, show_boxes, cam_x_px, cam_y_px);
         p2.render(ren, show_boxes, cam_x_px, cam_y_px);
+
+        // Under-character Juggle / Stun Meter during aerial hitstun
+        auto draw_juggle_bar = [&](const Fighter& f) {
+            if (f.stun_frames <= 0 || f.grounded) return;
+            int sx = static_cast<int>(f.x) - cam_x_px - 32;
+            int sy = static_cast<int>(f.y) - cam_y_px + 8;
+            float ratio = std::max(0.0f, std::min(1.0f, static_cast<float>(f.stun_frames) / static_cast<float>(std::max(1, f.max_stun_frames))));
+            SDL_SetRenderDrawColor(ren, 12, 16, 28, 220);
+            SDL_Rect bg{sx - 1, sy - 1, 66, 7};
+            SDL_RenderFillRect(ren, &bg);
+            SDL_SetRenderDrawColor(ren, ratio > 0.4f ? 60 : 255, ratio > 0.4f ? 220 : 185, ratio > 0.4f ? 255 : 40, 255);
+            SDL_Rect fg{sx, sy, static_cast<int>(64.0f * ratio), 5};
+            SDL_RenderFillRect(ren, &fg);
+        };
+        draw_juggle_bar(p1);
+        draw_juggle_bar(p2);
+
         fx.render_sparks(ren, cam_x_px, cam_y_px);
         draw_hud(ren, tex_obj, tex_csel_ob, p1, p2, p1_wins, p2_wins, cur_fps);
+
+        // High-jump off-screen top bubble indicator (using cropped portrait from chr_sel_ob.dat)
+        if (tex_csel_ob) {
+            auto draw_air_bubble = [&](const Fighter& f) {
+                int sy = static_cast<int>(f.y) - cam_y_px;
+                if (sy >= 85 || f.grid_slot < 0 || f.grid_slot >= 24 || f.grid_slot == 22) return;
+                int bx = std::max(24, std::min(kLogicalW - 60, static_cast<int>(f.x) - cam_x_px - 18));
+                int r = f.grid_slot / 3, c = f.grid_slot % 3;
+                int base_x = (r % 2 == 0) ? 9 : 3;
+                SDL_SetRenderDrawColor(ren, 235, 245, 255, 230);
+                SDL_Rect frame{bx - 2, 86, 40, 26};
+                SDL_RenderFillRect(ren, &frame);
+                SDL_Rect src{base_x + c * 40 + 2, 10 + r * 26 + 2, 34, 20};
+                SDL_Rect dst{bx, 88, 36, 22};
+                SDL_RenderCopy(ren, tex_csel_ob, &src, &dst);
+            };
+            draw_air_bubble(p1);
+            draw_air_bubble(p2);
+        }
         fx.render_announcer(ren);
         SDL_RenderPresent(ren);
     }
