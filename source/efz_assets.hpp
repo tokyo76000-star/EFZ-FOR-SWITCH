@@ -16,6 +16,7 @@ struct ColorRGBA {
 struct RawImage {
     uint16_t width = 0;
     uint16_t height = 0;
+    bool additive_hint = false; // true when black (0,0,1) effect canvas border was keyed out
     std::vector<uint32_t> rgba; // SDL_PIXELFORMAT_RGBA32
 };
 

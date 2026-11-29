@@ -311,6 +311,25 @@ bool load_sprite_dat(const std::string& path, SpritePack& out, int color_slot,
         for (size_t i = 0; i < total; ++i) {
             img.rgba[i] = pal32[decoded[i]];
         }
+        // Key out near-black (0,0,1) additive-effect canvas borders (effect.dat slot 1 -> char pal[41],
+        // fixes 570+ opaque black-boxed skill/explosion/beam sprites across akiko, nayukib, minagi, EXnanase, kano, mio)
+        if (w >= 12 && h >= 12) {
+            uint8_t blk_idx = (rle_thresh == 81) ? 1 : 41;
+            const ColorRGBA& bc = out.palette[blk_idx];
+            if (bc.a == 255 && bc.r <= 2 && bc.g <= 2 && bc.b <= 2) {
+                int c_hits = 0;
+                if (decoded[0] == blk_idx) c_hits++;
+                if (decoded[w - 1] == blk_idx) c_hits++;
+                if (decoded[static_cast<size_t>(h - 1) * w] == blk_idx) c_hits++;
+                if (decoded[static_cast<size_t>(h - 1) * w + (w - 1)] == blk_idx) c_hits++;
+                if (c_hits >= 3) {
+                    img.additive_hint = true;
+                    for (size_t i = 0; i < total; ++i) {
+                        if (decoded[i] == blk_idx) img.rgba[i] = 0x00000000u;
+                    }
+                }
+            }
+        }
         // Clean stray 1px BMP padding border lines on all 4 edges (e.g. Kanna #23, Ikumi #1074..1077/#1095)
         if (img.height >= 8 && img.width >= 8) {
             auto clean_edge_col = [&](uint16_t cx, uint16_t inner_x) {

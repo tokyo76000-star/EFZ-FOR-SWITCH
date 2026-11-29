@@ -123,7 +123,7 @@ SDL_Texture* create_texture_from_raw(SDL_Renderer* ren, const efz::RawImage& img
     SDL_Texture* tex = SDL_CreateTexture(
         ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, img.width, img.height);
     if (!tex) return nullptr;
-    SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+    SDL_SetTextureBlendMode(tex, img.additive_hint ? SDL_BLENDMODE_ADD : SDL_BLENDMODE_BLEND);
     SDL_UpdateTexture(tex, nullptr, img.rgba.data(), img.width * 4);
     return tex;
 }
@@ -724,6 +724,8 @@ struct Fighter {
 
     bool action_locked = false;
     bool move_has_hit = false;
+    int last_hit_frame = -1;
+    int multi_hit_cd = 0;
     int move_tier = 0; // 0=none, 1=light, 2=med, 3=heavy, 4=special, 5=super
     int dash_frames = 0;
     int dash_dir = 0; // +1 forward, -1 back
@@ -963,6 +965,8 @@ struct Fighter {
         last_rule_frame = -1;
         action_locked = lock;
         move_has_hit = false;
+        last_hit_frame = -1;
+        multi_hit_cd = 0;
         if (!lock) move_tier = 0;
     }
 
@@ -1161,6 +1165,7 @@ struct Fighter {
         }
         if (flash_frames > 0) flash_frames--;
         if (wakeup_invuln > 0) wakeup_invuln--;
+        if (multi_hit_cd > 0) multi_hit_cd--;
         if (stun_frames == 0 && guard_gauge < 1000) guard_gauge = std::min(1000, guard_gauge + 3);
         for (auto& g : ghosts) { if (g.life > 0) g.life--; }
         if (dash_frames > 0 && (dash_frames % 3 == 0)) {
@@ -1591,17 +1596,37 @@ struct Fighter {
                         e.frame_timer = 0;
                         e.frame_idx++;
                         if (e.frame_idx >= static_cast<int32_t>(eanim.frames.size())) {
-                            if (e.next_sub_pat >= 400 && e.sub_chain_depth < 2) {
+                            if (e.next_sub_pat >= 400 && e.sub_chain_depth < 3) {
                                 int32_t np_idx = find_pattern_index(e.next_sub_pat);
                                 if (np_idx >= 0) {
                                     const auto* np_phys = efz::find_exe_sub_physics(to_lower_str(char_name), e.next_sub_pat);
+                                    const auto& np_anim = pat.patterns[static_cast<size_t>(np_idx)];
+                                    int np_hb = 0, np_dmg = 0, np_dur = 0;
+                                    for (const auto& nf : np_anim.frames) {
+                                        if (!nf.hitboxes.empty()) np_hb++;
+                                        if (nf.damage > np_dmg) np_dmg = nf.damage;
+                                        np_dur += std::max<int32_t>(1, nf.duration);
+                                    }
                                     e.pat_idx = np_idx;
                                     e.frame_idx = 0;
                                     e.frame_timer = 0;
                                     e.sub_chain_depth++;
                                     e.next_sub_pat = np_phys ? np_phys->next_sub_pat : -1;
-                                    e.life = std::max(e.life, 42);
-                                    if (e.hits_left <= 0) e.hits_left = 1;
+                                    e.life = std::max(e.life, std::min(160, std::max(42, np_dur + 4)));
+                                    if (np_hb > 0 || np_dmg > 0) {
+                                        e.visual_only = false;
+                                        e.hits_left = std::max(e.hits_left, std::max(1, std::min(12, np_hb)));
+                                        e.bonus_damage = std::max(e.bonus_damage, np_dmg > 0 ? np_dmg : 300);
+                                    }
+                                    if (np_phys) {
+                                        float ndir = e.facing_right ? 1.0f : -1.0f;
+                                        if (np_phys->vx != 0.0f) e.vx = ndir * std::abs(np_phys->vx) * 0.85f;
+                                        if (np_phys->vy != 0.0f) e.vy = -np_phys->vy * 0.75f;
+                                        e.tracks_opp = (np_phys->flags & 1) != 0;
+                                        e.gnd_check  = (np_phys->flags & 2) != 0;
+                                        e.blend_mode = static_cast<uint8_t>((np_phys->flags >> 2) & 3);
+                                        e.z_behind   = (np_phys->flags & 16) != 0;
+                                    }
                                 } else {
                                     dead = true;
                                 }
@@ -1723,7 +1748,9 @@ struct Fighter {
                                     float svx = (sp_phys && sp_phys->vx != 0.0f) ? (dir * std::abs(sp_phys->vx) * 0.85f)
                                                                                  : (is_proj ? (dir * (cur_pid >= 300 ? 6.4f : 5.2f)) : 0.0f);
                                     float svy = (sp_phys && sp_phys->vy != 0.0f) ? (-sp_phys->vy * 0.75f) : 0.0f;
-                                    int hits  = has_hb ? (cur_pid >= 300 ? 4 : (is_ground_pillar ? 3 : 1)) : 0;
+                                    int hb_cnt = 0;
+                                    for (const auto& sf2 : sp_anim.frames) { if (!sf2.hitboxes.empty()) hb_cnt++; }
+                                    int hits  = has_hb ? std::max(1, std::min(12, (cur_pid >= 300 ? std::max(4, hb_cnt) : (is_ground_pillar ? std::max(3, hb_cnt) : std::max(1, hb_cnt))))) : 0;
                                     int life  = (is_proj || (sp_phys && (sp_phys->vx != 0.0f || sp_phys->vy != 0.0f)))
                                                 ? std::max(55, std::min(140, total_dur))
                                                 : std::max(28, std::min(140, total_dur));
@@ -1904,12 +1931,14 @@ struct Fighter {
                 int edy = static_cast<int>(e.y) - ef.origin_y * kScale - cam_y_px;
                 SDL_Rect edst{edx, edy, ew * kScale, eh * kScale};
                 SDL_SetTextureColorMod(etex, 255, 255, 255);
-                bool add_sub = (e.blend_mode == 1) || (e.visual_only && move_tier == 5);
-                Uint8 sub_alpha = (e.blend_mode == 2) ? 145 : (add_sub ? 195 : (e.visual_only ? 215 : 255));
+                bool spr_add = (ef.image_index >= 0 && static_cast<size_t>(ef.image_index) < pack.sprites.size() &&
+                                pack.sprites[static_cast<size_t>(ef.image_index)].additive_hint);
+                bool add_sub = (e.blend_mode == 1) || spr_add || (e.visual_only && move_tier == 5);
+                Uint8 sub_alpha = (e.blend_mode == 2) ? 145 : (add_sub ? 210 : (e.visual_only ? 215 : 255));
                 SDL_SetTextureAlphaMod(etex, sub_alpha);
                 if (add_sub) SDL_SetTextureBlendMode(etex, SDL_BLENDMODE_ADD);
                 SDL_RenderCopyEx(ren, etex, &esrc, &edst, 0.0, nullptr, e.facing_right ? SDL_FLIP_NONE : SDL_FLIP_HORIZONTAL);
-                if (add_sub) SDL_SetTextureBlendMode(etex, SDL_BLENDMODE_BLEND);
+                if (add_sub && !spr_add) SDL_SetTextureBlendMode(etex, SDL_BLENDMODE_BLEND);
                 SDL_SetTextureAlphaMod(etex, 255);
             }
         };
@@ -2175,6 +2204,17 @@ bool check_attack_hit(Fighter& atk, Fighter& def, const InputState& def_in,
                         }
                         atk.combo_display_timer = 75;
                     }
+                    if (!guarded && atk.action_locked && atk.chain_depth < 3 &&
+                        atk.pat_idx >= 0 && static_cast<size_t>(atk.pat_idx) < atk.pat.patterns.size()) {
+                        int32_t apid = atk.pat.patterns[static_cast<size_t>(atk.pat_idx)].id;
+                        if (const auto* hk2 = efz::find_exe_hook(to_lower_str(atk.char_name), apid, 2)) {
+                            if (hk2->p1 >= 200 && hk2->p1 != apid && atk.find_pattern_index(hk2->p1) >= 0) {
+                                atk.chain_depth++;
+                                atk.last_eff_pat_id = -1;
+                                atk.set_pattern_by_id(hk2->p1, true);
+                            }
+                        }
+                    }
                     hit_any = true;
                     break;
                 }
@@ -2182,7 +2222,20 @@ bool check_attack_hit(Fighter& atk, Fighter& def, const InputState& def_in,
         }
     }
 
-    if (atk.move_has_hit || def.hp <= 0) return hit_any;
+    if (def.hp <= 0) return hit_any;
+    if (atk.move_has_hit) {
+        bool allow_multi = false;
+        if (atk.move_tier >= 4 && atk.multi_hit_cd == 0 && atk.frame_idx != atk.last_hit_frame &&
+            atk.pat_idx >= 0 && static_cast<size_t>(atk.pat_idx) < atk.pat.patterns.size()) {
+            const auto& ap = atk.pat.patterns[static_cast<size_t>(atk.pat_idx)];
+            int hbf = 0;
+            for (const auto& pf : ap.frames) { if (!pf.hitboxes.empty()) hbf++; }
+            const efz::PatFrame* cf = atk.current_frame();
+            if (hbf >= 2 && cf && !cf->hitboxes.empty()) allow_multi = true;
+        }
+        if (!allow_multi) return hit_any;
+        atk.move_has_hit = false;
+    }
     const efz::PatFrame* af = atk.current_frame();
     const efz::PatFrame* df = def.current_frame();
     if (!af || !df) return hit_any;
@@ -2200,16 +2253,22 @@ bool check_attack_hit(Fighter& atk, Fighter& def, const InputState& def_in,
     // Build effective hitboxes (if special/super frame has damage>0 or active mid-frames without explicit .pat box)
     std::vector<efz::Box> eff_hits = af->hitboxes;
     int eff_dmg = af->damage;
-    if (eff_hits.empty() && atk.move_tier >= 4 && atk.frame_idx >= 1) {
+    if (eff_hits.empty() && af->damage > 0) {
+        eff_hits.push_back(efz::Box{0, 0, std::max(96, atw + 90), std::max(64, ath)});
+    } else if (eff_hits.empty() && atk.move_tier >= 4 && atk.frame_idx >= 1) {
         bool has_pat_boxes = false;
         if (atk.pat_idx >= 0 && static_cast<size_t>(atk.pat_idx) < atk.pat.patterns.size()) {
             for (const auto& pf : atk.pat.patterns[static_cast<size_t>(atk.pat_idx)].frames) {
                 if (!pf.hitboxes.empty()) { has_pat_boxes = true; break; }
             }
         }
-        if (!has_pat_boxes && atk.sub_entities.empty()) {
-            eff_hits.push_back(efz::Box{std::max(10, atw / 2), 16, std::max(36, atw + 18), std::max(44, ath - 10)});
-            eff_dmg = std::max(eff_dmg, atk.move_tier == 5 ? 85 : 55);
+        bool has_atk_sub = false;
+        for (const auto& se : atk.sub_entities) {
+            if (!se.visual_only || se.next_sub_pat >= 400) { has_atk_sub = true; break; }
+        }
+        if (!has_pat_boxes && !has_atk_sub) {
+            eff_hits.push_back(efz::Box{std::max(10, atw / 2), 16, std::max(36, atw + 28), std::max(44, ath - 8)});
+            eff_dmg = std::max(eff_dmg, atk.move_tier == 5 ? 95 : 55);
         }
     }
     if (eff_hits.empty()) return hit_any;
@@ -2228,6 +2287,8 @@ bool check_attack_hit(Fighter& atk, Fighter& def, const InputState& def_in,
                     return hit_any;
                 }
                 atk.move_has_hit = true;
+                atk.last_hit_frame = atk.frame_idx;
+                atk.multi_hit_cd = 6;
                 // Authentic .pat int[9] bits 11|12 (0x1800): Counter / Parry Stance (当身反击!)
                 if (!th_pre && (df->flags & 0x1800) != 0 && def.pat_idx >= 0 &&
                     static_cast<size_t>(def.pat_idx) < def.pat.patterns.size()) {
@@ -2304,6 +2365,24 @@ bool check_attack_hit(Fighter& atk, Fighter& def, const InputState& def_in,
                     if (af->kb_vy > 40 && (causes_kd || !def.grounded)) {
                         def.vy = -std::min(9.5f, std::max(4.5f, static_cast<float>(af->kb_vy) / 22.0f));
                         def.grounded = false;
+                    }
+                }
+                if (!guarded && def.hp > 0 && atk.action_locked && atk.chain_depth < 3 &&
+                    atk.pat_idx >= 0 && static_cast<size_t>(atk.pat_idx) < atk.pat.patterns.size()) {
+                    int32_t apid = atk.pat.patterns[static_cast<size_t>(atk.pat_idx)].id;
+                    if (const auto* hk2 = efz::find_exe_hook(to_lower_str(atk.char_name), apid, 2)) {
+                        if (hk2->p1 >= 200 && hk2->p1 != apid && atk.find_pattern_index(hk2->p1) >= 0 &&
+                            (atk.move_tier == 5 || th_hook != nullptr || af->damage == 0)) {
+                            atk.chain_depth++;
+                            atk.last_eff_pat_id = -1;
+                            atk.set_pattern_by_id(hk2->p1, true);
+                            if (th_hook != nullptr || af->damage == 0) {
+                                float dir_c = atk.facing_right ? 1.0f : -1.0f;
+                                def.x = std::max(40.0f, std::min(kStageWorldW - 40.0f, atk.x + dir_c * 58.0f));
+                                def.vx = 0.0f;
+                                def.stun_frames = std::max(def.stun_frames, 36);
+                            }
+                        }
                     }
                 }
                 int sp_gain = guarded ? (af->hitstun > 0 ? af->hitstun * 2 : 55)
@@ -2834,6 +2913,7 @@ int main(int argc, char* argv[]) {
     int p1_wins = 0, p2_wins = 0, round_num = 1, super_freeze = 0;
     int rounds_to_win = 2; // configurable in CONFIG (1, 2, or 3)
     int cfg_cursor = 0;
+    int result_timer = 0;
     int cfg_fps_idx = 1;       // 0=30FPS, 1=60FPS
     int cfg_dmg_idx = 1;       // 0=50%, 1=100%, 2=200%
     int cfg_fx_idx  = 1;       // 0=Simple, 1=Normal
@@ -3074,15 +3154,15 @@ int main(int argc, char* argv[]) {
                 if (title_cursor == 6) {
                     running = false;
                 } else if (title_cursor == 4) {
-                    cfg_cursor = 0;
-                    if (audio_ok) sounds.play_bgm(7, true); // EFZ.exe @ 0x75a586: Memorial Config BGM07.WAV!
-                    state = AppState::Config;
-                } else if (title_cursor == 5) {
                     replay_cursor = 0;
                     replay_in_action = false;
                     replay_action = 0;
                     if (audio_ok) sounds.play_bgm(7, true);
                     state = AppState::Replay;
+                } else if (title_cursor == 5) {
+                    cfg_cursor = 0;
+                    if (audio_ok) sounds.play_bgm(7, true); // EFZ.exe @ 0x75a586: Memorial Config BGM07.WAV!
+                    state = AppState::Config;
                 } else if (title_cursor <= 3) {
                     if (title_cursor == 0) mode = GameMode::Arcade;
                     else if (title_cursor == 1) mode = GameMode::VsCpu;
@@ -3316,7 +3396,8 @@ int main(int argc, char* argv[]) {
 
         // ---------------- STATE: RESULT (SYSTEM/WINNER.dat + result.dat + <CHAR>/00.dat) ----------------
         if (state == AppState::Result) {
-            if (menu_confirm) {
+            result_timer++;
+            if (menu_confirm && result_timer >= 35) {
                 sounds.play(sounds.se_confirm);
                 if (mode == GameMode::Arcade && last_winner_side == 1) {
                     arcade_stage++;
@@ -3348,18 +3429,43 @@ int main(int argc, char* argv[]) {
                 SDL_Rect dst_b{0, 0, kLogicalW, kLogicalH};
                 SDL_RenderCopy(ren, tex_csel_bg, &src_b, &dst_b);
             }
-            if (tex_win_portrait) {
-                SDL_Rect pdst{tex_win_quote ? -115 : 0, 0, kLogicalW, kLogicalH};
+            // Smooth ease-out transition: portrait slides in from left, quote bubble & WINNER slide/fade in
+            if (tex_win_portrait && result_timer >= 4) {
+                float pt = std::min(1.0f, static_cast<float>(result_timer - 4) / 24.0f);
+                float ease = 1.0f - (1.0f - pt) * (1.0f - pt);
+                int target_x = tex_win_quote ? -115 : 0;
+                int px = target_x - static_cast<int>((1.0f - ease) * 260.0f);
+                SDL_SetTextureAlphaMod(tex_win_portrait, static_cast<Uint8>(ease * 255.0f));
+                SDL_Rect pdst{px, 0, kLogicalW, kLogicalH};
                 SDL_RenderCopy(ren, tex_win_portrait, nullptr, &pdst);
+                SDL_SetTextureAlphaMod(tex_win_portrait, 255);
             }
-            if (tex_win_quote) {
-                SDL_Rect qdst{0, 0, kLogicalW, kLogicalH};
+            if (tex_win_quote && result_timer >= 20) {
+                float qt = std::min(1.0f, static_cast<float>(result_timer - 20) / 18.0f);
+                float qease = 1.0f - (1.0f - qt) * (1.0f - qt);
+                int qx = static_cast<int>((1.0f - qease) * 90.0f);
+                SDL_SetTextureAlphaMod(tex_win_quote, static_cast<Uint8>(qease * 255.0f));
+                SDL_Rect qdst{qx, 0, kLogicalW, kLogicalH};
                 SDL_RenderCopy(ren, tex_win_quote, nullptr, &qdst);
+                SDL_SetTextureAlphaMod(tex_win_quote, 255);
             }
-            if (tex_winner) {
+            if (tex_winner && result_timer >= 16) {
+                float wt = std::min(1.0f, static_cast<float>(result_timer - 16) / 18.0f);
+                float wease = 1.0f - (1.0f - wt) * (1.0f - wt);
+                int wy = 10 - static_cast<int>((1.0f - wease) * 48.0f);
+                SDL_SetTextureAlphaMod(tex_winner, static_cast<Uint8>(wease * 255.0f));
                 SDL_Rect wsrc{0, 0, 320, 96};
-                SDL_Rect wdst{10, 10, 320, 96};
+                SDL_Rect wdst{10, wy, 320, 96};
                 SDL_RenderCopy(ren, tex_winner, &wsrc, &wdst);
+                SDL_SetTextureAlphaMod(tex_winner, 255);
+            }
+            // Seamless white-to-scene fade-in continuing from KO white flash
+            if (result_timer < 24) {
+                Uint8 fa = static_cast<Uint8>(std::max(0, 255 - result_timer * 11));
+                SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+                SDL_SetRenderDrawColor(ren, 255, 255, 255, fa);
+                SDL_Rect full{0, 0, kLogicalW, kLogicalH};
+                SDL_RenderFillRect(ren, &full);
             }
             SDL_RenderPresent(ren);
             continue;
@@ -3753,6 +3859,7 @@ int main(int argc, char* argv[]) {
                     tex_win_quote = load_win_quote(ren, data_root, wf.char_name);
                     int win_bgm = (mode == GameMode::Arcade && last_winner_side == 1 && arcade_stage == 8) ? 4 : 2;
                     if (audio_ok) sounds.play_bgm(win_bgm, false); // EFZ.exe: BGM02 Victory / BGM04 Final Boss Clear
+                    result_timer = 0;
                     state = AppState::Result;
                     continue;
                 } else {
