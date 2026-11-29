@@ -72,6 +72,19 @@ constexpr int kNameplateRow[24] = {
     15, -1, 19
 };
 
+// Per-character Character Select portrait horizontal offset (1P = -off, 2P = +off)
+// Tuned individually for wide/off-center portraits (Misuzu=-236, Mishio=-132, Kano/NayukiB=-224)
+constexpr int kPortraitOffset[24] = {
+    192, 192, 192,
+    192, 192, 192,
+    192, 192, 192,
+    192, 192, 192,
+    236, 224, 192,
+    192, 192, 192,
+    224, 132, 192,
+    192, 192, 192
+};
+
 std::string to_lower_str(std::string s) {
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
@@ -141,29 +154,82 @@ bool rects_overlap(const SDL_Rect& a, const SDL_Rect& b) {
 }
 
 struct SoundBank {
+    std::string root;
     Mix_Music* bgm = nullptr;
-    Mix_Chunk* se_hit_light = nullptr;
-    Mix_Chunk* se_hit_heavy = nullptr;
-    Mix_Chunk* se_guard = nullptr;
-    Mix_Chunk* se_ko = nullptr;
-    Mix_Chunk* se_move = nullptr;
-    Mix_Chunk* se_confirm = nullptr;
-    Mix_Chunk* se_cancel = nullptr;
+    int current_bgm_id = -1;
+
+    // Verified against EFZ.exe (0x406780..0x4069f1 & +0x2c9) and user's WAVE/SE/ directory
+    Mix_Chunk* se_hit_light = nullptr;  // 00.WAV
+    Mix_Chunk* se_hit_med = nullptr;    // 20.WAV
+    Mix_Chunk* se_hit_heavy = nullptr;  // 01.WAV / 21.WAV
+    Mix_Chunk* se_guard = nullptr;      // 02.WAV
+    Mix_Chunk* se_dash = nullptr;       // 03.WAV
+    Mix_Chunk* se_jump = nullptr;       // 04.WAV
+    Mix_Chunk* se_ko = nullptr;         // 05.WAV
+    Mix_Chunk* se_confirm = nullptr;    // 06.WAV (EFZ.exe: push 0x6)
+    Mix_Chunk* se_cancel = nullptr;     // 07.WAV
+    Mix_Chunk* se_move = nullptr;       // 08.WAV (EFZ.exe: push 0x8)
+    Mix_Chunk* se_swing = nullptr;      // 09.WAV (333 refs in EFZ.exe)
+    Mix_Chunk* se_special = nullptr;    // 33.WAV (104 refs in EFZ.exe)
+    Mix_Chunk* se_super = nullptr;      // 37.WAV (102 refs in EFZ.exe)
+    Mix_Chunk* se_round = nullptr;      // 40.wav (announcer)
+    Mix_Chunk* se_ready = nullptr;      // 41.wav (announcer)
+    Mix_Chunk* se_attack = nullptr;     // 42.wav (announcer)
+    Mix_Chunk* se_down = nullptr;       // 43.wav (announcer)
+
+    Mix_Chunk* load_se_id(int id) const {
+        char rel[64];
+        std::snprintf(rel, sizeof(rel), "WAVE/SE/%02d.WAV", id);
+        std::string full = efz::resolve_path_ci(root, rel);
+        return Mix_LoadWAV(full.c_str());
+    }
+
+    void play_bgm(int bgm_id, bool loop = true) {
+        if (root.empty()) return;
+        if (current_bgm_id == bgm_id && bgm != nullptr) return;
+        if (bgm) {
+            Mix_FreeMusic(bgm);
+            bgm = nullptr;
+        }
+        char rel[64];
+        std::snprintf(rel, sizeof(rel), "WAVE/BGM/BGM%02d.WAV", bgm_id);
+        std::string full = efz::resolve_path_ci(root, rel);
+        bgm = Mix_LoadMUS(full.c_str());
+        if (!bgm && bgm_id != 0) {
+            // Graceful fallback to BGM00.WAV if a track is missing
+            std::string fb = efz::resolve_path_ci(root, "WAVE/BGM/BGM00.WAV");
+            bgm = Mix_LoadMUS(fb.c_str());
+        }
+        if (bgm) {
+            current_bgm_id = bgm_id;
+            Mix_VolumeMusic(76);
+            Mix_PlayMusic(bgm, loop ? -1 : 1);
+        } else {
+            current_bgm_id = -1;
+        }
+    }
 
     void load(const std::string& data_root) {
-        std::string bgm_path = efz::resolve_path_ci(data_root, "WAVE/BGM/BGM00.WAV");
-        bgm = Mix_LoadMUS(bgm_path.c_str());
-        if (bgm) {
-            Mix_VolumeMusic(72);
-            Mix_PlayMusic(bgm, -1);
-        }
-        se_hit_light = Mix_LoadWAV(efz::resolve_path_ci(data_root, "WAVE/SE/00.WAV").c_str());
-        se_hit_heavy = Mix_LoadWAV(efz::resolve_path_ci(data_root, "WAVE/SE/01.WAV").c_str());
-        se_guard     = Mix_LoadWAV(efz::resolve_path_ci(data_root, "WAVE/SE/02.WAV").c_str());
-        se_ko        = Mix_LoadWAV(efz::resolve_path_ci(data_root, "WAVE/SE/05.WAV").c_str());
-        se_move      = Mix_LoadWAV(efz::resolve_path_ci(data_root, "WAVE/SE/08.WAV").c_str());
-        se_confirm   = Mix_LoadWAV(efz::resolve_path_ci(data_root, "WAVE/SE/07.WAV").c_str());
-        se_cancel    = Mix_LoadWAV(efz::resolve_path_ci(data_root, "WAVE/SE/09.WAV").c_str());
+        root = data_root;
+        se_hit_light = load_se_id(0);
+        se_hit_heavy = load_se_id(1);
+        se_hit_med   = load_se_id(20);
+        if (!se_hit_med) se_hit_med = se_hit_light;
+        se_guard     = load_se_id(2);
+        se_dash      = load_se_id(3);
+        se_jump      = load_se_id(4);
+        se_ko        = load_se_id(5);
+        se_confirm   = load_se_id(6);
+        se_cancel    = load_se_id(7);
+        se_move      = load_se_id(8);
+        se_swing     = load_se_id(9);
+        se_special   = load_se_id(33);
+        se_super     = load_se_id(37);
+        se_round     = load_se_id(40);
+        se_ready     = load_se_id(41);
+        se_attack    = load_se_id(42);
+        se_down      = load_se_id(43);
+        play_bgm(0, true); // Title Screen BGM00.WAV
     }
 
     void play(Mix_Chunk* c) const {
@@ -172,16 +238,27 @@ struct SoundBank {
 
     void destroy() {
         if (bgm) Mix_FreeMusic(bgm);
-        if (se_hit_light) Mix_FreeChunk(se_hit_light);
-        if (se_hit_heavy) Mix_FreeChunk(se_hit_heavy);
-        if (se_guard) Mix_FreeChunk(se_guard);
-        if (se_ko) Mix_FreeChunk(se_ko);
-        if (se_move) Mix_FreeChunk(se_move);
-        if (se_confirm) Mix_FreeChunk(se_confirm);
-        if (se_cancel) Mix_FreeChunk(se_cancel);
         bgm = nullptr;
-        se_hit_light = se_hit_heavy = se_guard = se_ko = nullptr;
-        se_move = se_confirm = se_cancel = nullptr;
+        current_bgm_id = -1;
+        auto free_c = [](Mix_Chunk*& c) { if (c) { Mix_FreeChunk(c); c = nullptr; } };
+        if (se_hit_med == se_hit_light) se_hit_med = nullptr;
+        free_c(se_hit_light);
+        free_c(se_hit_med);
+        free_c(se_hit_heavy);
+        free_c(se_guard);
+        free_c(se_dash);
+        free_c(se_jump);
+        free_c(se_ko);
+        free_c(se_confirm);
+        free_c(se_cancel);
+        free_c(se_move);
+        free_c(se_swing);
+        free_c(se_special);
+        free_c(se_super);
+        free_c(se_round);
+        free_c(se_ready);
+        free_c(se_attack);
+        free_c(se_down);
     }
 };
 
@@ -331,7 +408,7 @@ struct EffectSystem {
         }
     }
 
-    void update() {
+    void update(const SoundBank& sounds) {
         // Update world hit/guard/dash/super sparks
         for (size_t i = 0; i < sparks.size(); ) {
             auto& s = sparks[i];
@@ -370,6 +447,7 @@ struct EffectSystem {
             if (main_frame >= static_cast<int32_t>(anim->frames.size())) {
                 if (seq_stage == 0) {
                     // ROUND X -> GET READY? part 1 + hollow sweep (pat 6) + cyan band (pat 18) + subtitle (pat 27)
+                    sounds.play(sounds.se_ready);
                     seq_stage = 1;
                     main_pat_id = 22; main_frame = 0; main_timer = 0;
                     sub_pat_id = -1;
@@ -383,6 +461,7 @@ struct EffectSystem {
                     fx_pat_id = -1;
                 } else if (seq_stage == 2) {
                     // GET READY? -> ATTACK!! part 1 + motion-blur streak (pat 7) + cyan band (pat 18)
+                    sounds.play(sounds.se_attack);
                     seq_stage = 3;
                     main_pat_id = 24; main_frame = 0; main_timer = 0;
                     fx_pat_id = 7; fx_frame = 0; fx_timer = 0;
@@ -594,7 +673,7 @@ struct Fighter {
         }
 
         if (audio_ok) {
-            for (int i = 0; i < 6; ++i) {
+            for (int i = 0; i < 16; ++i) {
                 char vrel[64];
                 std::snprintf(vrel, sizeof(vrel), "WAVE/%02d.wav", i);
                 std::string vpath = efz::resolve_path_ci(entry.dir_path, vrel);
@@ -814,13 +893,16 @@ struct Fighter {
                 grounded = false;
             }
             set_pattern_by_id(50, true);
-            sounds.play((dmg >= 40 || atk_tier >= 3) && sounds.se_hit_heavy ? sounds.se_hit_heavy : sounds.se_hit_light);
+            if (atk_tier >= 3 && sounds.se_hit_heavy) sounds.play(sounds.se_hit_heavy);
+            else if (atk_tier == 2 && sounds.se_hit_med) sounds.play(sounds.se_hit_med);
+            else sounds.play(sounds.se_hit_light);
+            if (voices.size() > 7) play_voice(6 + (std::rand() % 3));
         }
         return final_dmg;
     }
 
     void update(const InputState& in, float opponent_x, bool round_over,
-                EffectSystem& fx, int& super_freeze) {
+                const SoundBank& sounds, EffectSystem& fx, int& super_freeze) {
         if (pat.patterns.empty()) return;
 
         if (display_hp > static_cast<float>(hp)) {
@@ -927,8 +1009,12 @@ struct Fighter {
                 power -= 1000;
                 super_freeze = 14;
                 fx.spawn_spark(1, x, y - 95.0f, facing_right); // Huge blue-white Super Flash!
+                sounds.play(sounds.se_super ? sounds.se_super : sounds.se_special);
             } else if (wanted_tier == 4) {
                 add_power(45);
+                sounds.play(sounds.se_special ? sounds.se_special : sounds.se_swing);
+            } else {
+                sounds.play(sounds.se_swing);
             }
 
             if (grounded) vx = launch_vx;
@@ -939,13 +1025,34 @@ struct Fighter {
             return true;
         };
 
+        // Instant Charge (IC) cancel: L + R with >= 1000 power cancels recovery/pressure with blue burst!
+        if (!round_over && in.btn_dash && in.btn_sp && power >= 1000 && hp > 0 && stun_frames == 0) {
+            power -= 1000;
+            action_locked = false;
+            move_tier = 0;
+            dash_frames = 0;
+            fx.spawn_spark(0, x, y - 80.0f, facing_right);
+            fx.spawn_spark(8, x, static_cast<float>(kGroundY) - 6.0f, facing_right);
+            sounds.play(sounds.se_special ? sounds.se_special : sounds.se_confirm);
+            set_pattern_by_id(grounded ? 0 : 9, false);
+        }
+
         if (stun_frames > 0) {
             stun_frames--;
             vx *= 0.86f;
-            if (stun_frames == 0 && hp > 0) {
+            // Air recovery when airborne near end of hitstun
+            if (!grounded && hp > 0 && stun_frames <= 6 && any_atk) {
+                stun_frames = 0;
                 action_locked = false;
                 move_tier = 0;
-                set_pattern_by_id(0, false);
+                vy = -4.5f;
+                vx = facing_right ? -3.0f : 3.0f;
+                fx.spawn_spark(8, x, y - 50.0f, facing_right);
+                set_pattern_by_id(9, false);
+            } else if (stun_frames == 0 && hp > 0) {
+                action_locked = false;
+                move_tier = 0;
+                set_pattern_by_id(grounded ? 0 : 9, false);
             }
         } else if (!round_over && action_locked && move_has_hit && move_tier > 0 && move_tier < 5 && any_atk) {
             // Chain Combo Cancel (Gatling: Light -> Medium -> Heavy -> Special -> Super)!
@@ -981,16 +1088,19 @@ struct Fighter {
                     dash_dir = 1;
                     set_pattern_by_id(4, false);
                     fx.spawn_spark(8, x, static_cast<float>(kGroundY) - 6.0f, facing_right);
+                    sounds.play(sounds.se_dash);
                 } else if (want_back_dash) {
                     dash_frames = 12;
                     dash_dir = -1;
                     set_pattern_by_id(5, false);
                     fx.spawn_spark(8, x, static_cast<float>(kGroundY) - 6.0f, !facing_right);
+                    sounds.play(sounds.se_dash);
                 } else if (in.up) {
                     vy = -10.8f;
                     vx = in.right ? 3.4f : (in.left ? -3.4f : 0.0f);
                     grounded = false;
                     set_pattern_by_id(9, false);
+                    sounds.play(sounds.se_jump);
                 } else if (in.down) {
                     vx = 0.0f;
                     set_pattern_by_id(3, false);
@@ -1068,26 +1178,27 @@ struct Fighter {
         }
     }
 
-    void draw_ground_shadow(SDL_Renderer* ren, int sx, int ground_sy, float air_h) const {
-        float shrink = std::max(0.45f, 1.0f - air_h / 260.0f);
-        int rx = static_cast<int>(38.0f * shrink);
-        int ry = static_cast<int>(8.0f * shrink);
-        if (rx < 6 || ry < 2) return;
-        SDL_SetRenderDrawColor(ren, 0, 0, 0, 128);
-        for (int dy = -ry; dy <= ry; ++dy) {
-            float t = static_cast<float>(dy) / static_cast<float>(ry);
-            int half_w = static_cast<int>(static_cast<float>(rx) * std::sqrt(std::max(0.0f, 1.0f - t * t)));
-            if (half_w > 0) {
-                SDL_Rect span{sx - half_w, ground_sy + dy, half_w * 2, 1};
-                SDL_RenderFillRect(ren, &span);
-            }
-        }
+    void draw_silhouette_shadow(SDL_Renderer* ren, SDL_Texture* tex, int draw_x, int tex_w, int tex_h,
+                                int ground_sy, float air_h, bool face_r, int cam_x_px) const {
+        if (!tex || tex_w <= 0 || tex_h <= 0) return;
+        float shrink = std::max(0.45f, 1.0f - air_h / 300.0f);
+        int sh_w = std::max(8, static_cast<int>(static_cast<float>(tex_w * kScale) * shrink));
+        int sh_h = std::max(8, static_cast<int>(static_cast<float>(tex_h * kScale) * 0.24f * shrink));
+        int full_w = tex_w * kScale;
+        int sx = (draw_x - cam_x_px) + (full_w - sh_w) / 2;
+        int sy = ground_sy - sh_h / 3;
+        SDL_Rect sdst{sx, sy, sh_w, sh_h};
+        Uint8 alpha = static_cast<Uint8>(std::max(45.0f, 118.0f * shrink));
+        SDL_SetTextureColorMod(tex, 0, 0, 0);
+        SDL_SetTextureAlphaMod(tex, alpha);
+        SDL_RendererFlip sflip = static_cast<SDL_RendererFlip>(
+            (face_r ? SDL_FLIP_NONE : SDL_FLIP_HORIZONTAL) | SDL_FLIP_VERTICAL);
+        SDL_RenderCopyEx(ren, tex, nullptr, &sdst, 0.0, nullptr, sflip);
+        SDL_SetTextureAlphaMod(tex, 255);
+        SDL_SetTextureColorMod(tex, 255, 255, 255);
     }
 
     void render(SDL_Renderer* ren, bool show_boxes, int cam_x_px, int cam_y_px) const {
-        // Authentic EFZ ground shadow under fighter feet (shrinks when airborne)
-        draw_ground_shadow(ren, static_cast<int>(x) - cam_x_px, kGroundY - cam_y_px,
-                           std::max(0.0f, static_cast<float>(kGroundY) - y));
         // Render Misuzu's crow (Sora) using exact frame origin_x / origin_y (zero wing-flap jitter!)
         if (has_crow && crow_pat_idx >= 0) {
             const auto& canim = pat.patterns[static_cast<size_t>(crow_pat_idx)];
@@ -1134,6 +1245,11 @@ struct Fighter {
 
         int draw_x, draw_y, tex_w, tex_h;
         get_draw_origin(draw_x, draw_y, tex_w, tex_h);
+
+        // Authentic EFZ human-shaped dynamic shadow projected from current sprite onto ground!
+        draw_silhouette_shadow(ren, tex, draw_x, tex_w, tex_h,
+                               kGroundY - cam_y_px, std::max(0.0f, static_cast<float>(kGroundY) - y),
+                               facing_right, cam_x_px);
 
         if (flash_frames > 0) {
             if (flash_guard) SDL_SetTextureColorMod(tex, 130, 190, 255);
@@ -1569,7 +1685,7 @@ int main(int argc, char* argv[]) {
     bool audio_ok = (Mix_OpenAudio(22050, AUDIO_S16SYS, 2, 1024) == 0);
 
     SDL_Window* win = SDL_CreateWindow(
-        "Eternal Fighter Zero - Switch Native Port v0.4.1",
+        "Eternal Fighter Zero - Switch Native Port v0.5",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         1280, 720,
 #ifdef __SWITCH__
@@ -1739,8 +1855,10 @@ int main(int argc, char* argv[]) {
 
         ko_timer = 0;
         hitstop = 0;
+        if (audio_ok) sounds.play_bgm(10 + stage_idx, true);
         fx.clear_sparks();
         fx.start_round_intro(round_num);
+        sounds.play(sounds.se_round);
         state = AppState::Battle;
     };
 
@@ -1989,17 +2107,19 @@ int main(int argc, char* argv[]) {
                 SDL_RenderCopy(ren, tex_csel_bg, &src, &dst);
             }
 
-            // 1P Portrait (left side): PC-aligned -192 offset (centered cleanly across all 24 chars)
+            // 1P Portrait (left side): per-character tuned offset (Misuzu=-236, Mishio=-132, others=-192)
             bool show_p1_portrait = (cs_step != CharSelStep::PickP1Char) && p1_portrait_tex;
             if (show_p1_portrait) {
-                SDL_Rect dst{-192, 0, 640, 480};
+                int off1 = kPortraitOffset[cs_p1_slot];
+                SDL_Rect dst{-off1, 0, 640, 480};
                 SDL_RenderCopyEx(ren, p1_portrait_tex, nullptr, &dst, 0.0, nullptr, SDL_FLIP_HORIZONTAL);
             }
 
-            // 2P Portrait (right side): PC-aligned +192 offset (centered cleanly across all 24 chars)
+            // 2P Portrait (right side): per-character tuned offset
             bool show_p2_portrait = (cs_step == CharSelStep::PickP2Color) && p2_portrait_tex;
             if (show_p2_portrait) {
-                SDL_Rect dst{192, 0, 640, 480};
+                int off2 = kPortraitOffset[cs_p2_slot];
+                SDL_Rect dst{off2, 0, 640, 480};
                 SDL_RenderCopy(ren, p2_portrait_tex, nullptr, &dst);
             }
 
@@ -2173,6 +2293,7 @@ int main(int argc, char* argv[]) {
             cs_step = CharSelStep::PickP1Char;
             if (p1_portrait_tex) { SDL_DestroyTexture(p1_portrait_tex); p1_portrait_tex = nullptr; }
             if (p2_portrait_tex) { SDL_DestroyTexture(p2_portrait_tex); p2_portrait_tex = nullptr; }
+            if (audio_ok) sounds.play_bgm(6, true);
             state = AppState::CharSelect;
             continue;
         }
@@ -2225,6 +2346,7 @@ int main(int argc, char* argv[]) {
                 if (p1.hp <= 0 && p2.hp > 0) p2_wins++;
                 else if (p2.hp <= 0 && p1.hp > 0) p1_wins++;
                 fx.start_ko(dbl);
+                sounds.play(sounds.se_down);
             }
             ko_timer++;
             if (ko_timer > 130) {
@@ -2241,10 +2363,11 @@ int main(int argc, char* argv[]) {
                 p2.reset_round(750.0f, false, match_over);
                 fx.clear_sparks();
                 fx.start_round_intro(round_num);
+                sounds.play(sounds.se_round);
             }
         }
 
-        fx.update();
+        fx.update(sounds);
         bool intro_lock = fx.locks_combat();
         if (intro_lock) {
             in1 = InputState{};
@@ -2256,8 +2379,8 @@ int main(int argc, char* argv[]) {
         } else if (hitstop > 0) {
             hitstop--;
         } else {
-            p1.update(in1, p2.x, round_over || intro_lock, fx, super_freeze);
-            p2.update(in2, p1.x, round_over || intro_lock, fx, super_freeze);
+            p1.update(in1, p2.x, round_over || intro_lock, sounds, fx, super_freeze);
+            p2.update(in2, p1.x, round_over || intro_lock, sounds, fx, super_freeze);
             resolve_pushboxes(p1, p2);
             if (!round_over && !intro_lock) {
                 check_attack_hit(p1, p2, in2, sounds, fx, hitstop, infinite_hp);
