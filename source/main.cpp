@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -79,10 +80,12 @@ struct InputState {
     bool right = false;
     bool down = false;
     bool up = false;
-    bool btn_a = false; // Light (Y)
-    bool btn_b = false; // Medium (X)
-    bool btn_c = false; // Heavy (A)
-    bool btn_d = false; // Special (B)
+    bool btn_a = false;    // Light (Y)
+    bool btn_b = false;    // Medium (X)
+    bool btn_c = false;    // Heavy (A)
+    bool btn_d = false;    // Special / Extra (B)
+    bool btn_dash = false; // Dash shortcut (L)
+    bool btn_sp = false;   // Special/Super shortcut (R)
 };
 
 struct ColorChoice {
@@ -180,9 +183,253 @@ struct SoundBank {
     }
 };
 
+struct ActiveSpark {
+    int32_t pat_id = -1;
+    int32_t frame_idx = 0;
+    int32_t timer = 0;
+    float x = 0.0f;
+    float y = 0.0f;
+    bool facing_right = true;
+};
+
+struct EffectSystem {
+    efz::PatFile pat;
+    std::vector<SDL_Texture*> textures; // sparse cache indexed by effect.dat sprite index
+
+    // Announcer multi-layer sequence:
+    // stage 0: ROUND (pat 21) + round digit (pat 57..60) + streak overlay (pat 5)
+    // stage 1: GET READY? part 1 (pat 22) + hollow sweep overlay (pat 6)
+    // stage 2: GET READY? part 2 (pat 23)
+    // stage 3: ATTACK!! part 1 (pat 24) + motion-blur overlay (pat 7) [combat unlocks!]
+    // stage 4: ATTACK!! part 2 (pat 25)
+    // stage 10: DOWN (pat 48) or DOUBLE K.O (pat 30)
+    int seq_stage = -1;
+    int round_num = 1;
+    int32_t main_pat_id = -1;
+    int32_t main_frame = 0;
+    int32_t main_timer = 0;
+
+    int32_t sub_pat_id = -1; // round number or overlay
+    int32_t sub_frame = 0;
+    int32_t sub_timer = 0;
+
+    int32_t fx_pat_id = -1; // speed streak / hollow outline overlay
+    int32_t fx_frame = 0;
+    int32_t fx_timer = 0;
+
+    bool active = false;
+    std::vector<ActiveSpark> sparks;
+
+    void load(SDL_Renderer* ren, const std::string& data_root) {
+        std::string dat_path = efz::resolve_path_ci(data_root, "SYSTEM/EFFECT/effect.dat");
+        std::string pat_path = efz::resolve_path_ci(data_root, "SYSTEM/EFFECT/effect.pat");
+        efz::SpritePack sp;
+        if (!efz::load_pat(pat_path, pat)) return;
+        if (!efz::load_sprite_dat(dat_path, sp, 0, nullptr, 81)) return;
+
+        textures.assign(sp.sprites.size(), nullptr);
+        const int32_t needed_ids[] = {
+            0, 1, 3, 5, 6, 7, 8, 11, 12, 13, 14,
+            21, 22, 23, 24, 25, 30, 48, 57, 58, 59, 60
+        };
+        for (int32_t pid : needed_ids) {
+            const efz::PatAnimation* anim = pat.find_by_id(pid);
+            if (!anim) continue;
+            for (const auto& f : anim->frames) {
+                if (f.image_index >= 0 && static_cast<size_t>(f.image_index) < sp.sprites.size() &&
+                    !textures[static_cast<size_t>(f.image_index)]) {
+                    textures[static_cast<size_t>(f.image_index)] =
+                        create_texture_from_raw(ren, sp.sprites[static_cast<size_t>(f.image_index)]);
+                }
+            }
+        }
+    }
+
+    void destroy() {
+        for (SDL_Texture* t : textures) if (t) SDL_DestroyTexture(t);
+        textures.clear();
+        sparks.clear();
+    }
+
+    void clear_sparks() {
+        sparks.clear();
+    }
+
+    void spawn_spark(int32_t pat_id, float wx, float wy, bool facing_right) {
+        if (textures.empty() || !pat.find_by_id(pat_id)) return;
+        if (sparks.size() >= 24) sparks.erase(sparks.begin());
+        ActiveSpark s;
+        s.pat_id = pat_id;
+        s.frame_idx = 0;
+        s.timer = 0;
+        s.x = wx;
+        s.y = wy;
+        s.facing_right = facing_right;
+        sparks.push_back(s);
+    }
+
+    void start_round_intro(int rnum) {
+        round_num = std::max(1, std::min(4, rnum));
+        seq_stage = 0;
+        main_pat_id = 21; // ROUND
+        main_frame = 0;
+        main_timer = 0;
+        sub_pat_id = 56 + round_num; // pat 57='1', 58='2', 59='3', 60='4'
+        sub_frame = 0;
+        sub_timer = 0;
+        fx_pat_id = 5; // horizontal speed streak + ring
+        fx_frame = 0;
+        fx_timer = 0;
+        active = !textures.empty();
+    }
+
+    void start_ko(bool double_ko) {
+        seq_stage = 10;
+        main_pat_id = double_ko ? 30 : 48; // DOUBLE K.O or DOWN
+        main_frame = 0;
+        main_timer = 0;
+        sub_pat_id = -1;
+        fx_pat_id = -1;
+        active = !textures.empty();
+    }
+
+    bool locks_combat() const {
+        return active && (seq_stage == 0 || seq_stage == 1 || seq_stage == 2);
+    }
+
+    void advance_layer(int32_t& pid, int32_t& fidx, int32_t& tmr, bool clear_on_end) {
+        if (pid < 0) return;
+        const efz::PatAnimation* anim = pat.find_by_id(pid);
+        if (!anim || anim->frames.empty()) { pid = -1; return; }
+        int32_t dur = std::max<int32_t>(1, anim->frames[static_cast<size_t>(fidx)].duration);
+        tmr++;
+        if (tmr >= dur) {
+            tmr = 0;
+            fidx++;
+            if (fidx >= static_cast<int32_t>(anim->frames.size())) {
+                if (clear_on_end) pid = -1;
+                else fidx = static_cast<int32_t>(anim->frames.size()) - 1;
+            }
+        }
+    }
+
+    void update() {
+        // Update world hit/guard/dash/super sparks
+        for (size_t i = 0; i < sparks.size(); ) {
+            auto& s = sparks[i];
+            const efz::PatAnimation* anim = pat.find_by_id(s.pat_id);
+            if (!anim || anim->frames.empty()) {
+                sparks.erase(sparks.begin() + static_cast<std::ptrdiff_t>(i));
+                continue;
+            }
+            int32_t dur = std::max<int32_t>(1, anim->frames[static_cast<size_t>(s.frame_idx)].duration);
+            s.timer++;
+            if (s.timer >= dur) {
+                s.timer = 0;
+                s.frame_idx++;
+                if (s.frame_idx >= static_cast<int32_t>(anim->frames.size())) {
+                    sparks.erase(sparks.begin() + static_cast<std::ptrdiff_t>(i));
+                    continue;
+                }
+            }
+            ++i;
+        }
+
+        if (!active) return;
+
+        advance_layer(sub_pat_id, sub_frame, sub_timer, true);
+        advance_layer(fx_pat_id, fx_frame, fx_timer, true);
+
+        const efz::PatAnimation* anim = pat.find_by_id(main_pat_id);
+        if (!anim || anim->frames.empty()) { active = false; return; }
+        int32_t dur = std::max<int32_t>(1, anim->frames[static_cast<size_t>(main_frame)].duration);
+        main_timer++;
+        if (main_timer >= dur) {
+            main_timer = 0;
+            main_frame++;
+            if (main_frame >= static_cast<int32_t>(anim->frames.size())) {
+                if (seq_stage == 0) {
+                    // ROUND X -> GET READY? part 1 + hollow outline sweep (pat 6)
+                    seq_stage = 1;
+                    main_pat_id = 22; main_frame = 0; main_timer = 0;
+                    sub_pat_id = -1;
+                    fx_pat_id = 6; fx_frame = 0; fx_timer = 0;
+                } else if (seq_stage == 1) {
+                    // GET READY? part 1 -> GET READY? part 2
+                    seq_stage = 2;
+                    main_pat_id = 23; main_frame = 0; main_timer = 0;
+                    fx_pat_id = -1;
+                } else if (seq_stage == 2) {
+                    // GET READY? -> ATTACK!! part 1 + motion-blur streak (pat 7)
+                    seq_stage = 3;
+                    main_pat_id = 24; main_frame = 0; main_timer = 0;
+                    fx_pat_id = 7; fx_frame = 0; fx_timer = 0;
+                } else if (seq_stage == 3) {
+                    // ATTACK!! part 1 -> ATTACK!! part 2
+                    seq_stage = 4;
+                    main_pat_id = 25; main_frame = 0; main_timer = 0;
+                    fx_pat_id = -1;
+                } else if (seq_stage == 10) {
+                    // Hold KO banner until round resets
+                    main_frame = static_cast<int32_t>(anim->frames.size()) - 1;
+                } else {
+                    active = false;
+                }
+            }
+        }
+    }
+
+    void draw_pat_frame(SDL_Renderer* ren, int32_t pid, int32_t fidx, int anchor_x, int anchor_y,
+                        bool facing_right = true, Uint8 alpha = 255) const {
+        if (pid < 0) return;
+        const efz::PatAnimation* anim = pat.find_by_id(pid);
+        if (!anim || anim->frames.empty()) return;
+        if (fidx < 0 || fidx >= static_cast<int32_t>(anim->frames.size())) return;
+        const auto& f = anim->frames[static_cast<size_t>(fidx)];
+        if (f.image_index < 0 || static_cast<size_t>(f.image_index) >= textures.size()) return;
+        SDL_Texture* tex = textures[static_cast<size_t>(f.image_index)];
+        if (!tex) return;
+        int w = 0, h = 0;
+        SDL_QueryTexture(tex, nullptr, nullptr, &w, &h);
+        int dx = facing_right ? (anchor_x - f.origin_x * kScale) : (anchor_x - (w - f.origin_x) * kScale);
+        int dy = anchor_y - f.origin_y * kScale;
+        SDL_Rect dst{dx, dy, w * kScale, h * kScale};
+        SDL_SetTextureAlphaMod(tex, alpha);
+        SDL_RendererFlip flip = facing_right ? SDL_FLIP_NONE : SDL_FLIP_HORIZONTAL;
+        SDL_RenderCopyEx(ren, tex, nullptr, &dst, 0.0, nullptr, flip);
+        if (alpha != 255) SDL_SetTextureAlphaMod(tex, 255);
+    }
+
+    void render_sparks(SDL_Renderer* ren) const {
+        for (const auto& s : sparks) {
+            draw_pat_frame(ren, s.pat_id, s.frame_idx,
+                           static_cast<int>(s.x), static_cast<int>(s.y), s.facing_right, 255);
+        }
+    }
+
+    void render_announcer(SDL_Renderer* ren) const {
+        if (!active) return;
+        constexpr int cx = kLogicalW / 2;
+        constexpr int cy = 228;
+        if (seq_stage == 10 && main_pat_id == 30) {
+            // DOUBLE K.O has origin (0,0), center it nicely
+            draw_pat_frame(ren, main_pat_id, main_frame, cx - 288, cy - 47, true, 255);
+            return;
+        }
+        if (fx_pat_id >= 0) {
+            draw_pat_frame(ren, fx_pat_id, fx_frame, cx, cy, true, 215);
+        }
+        draw_pat_frame(ren, main_pat_id, main_frame, cx, cy, true, 255);
+        if (sub_pat_id >= 0) {
+            draw_pat_frame(ren, sub_pat_id, sub_frame, cx, cy, true, 255);
+        }
+    }
+};
+
 struct Fighter {
     std::string char_name;
     int char_index = 0;
+    int grid_slot = 0; // 0..23 index in kGridRoster for HUD corner portrait
     efz::SpritePack pack;
     efz::PatFile pat;
     std::vector<SDL_Texture*> textures;
@@ -197,6 +444,7 @@ struct Fighter {
 
     int hp = kMaxHP;
     float display_hp = static_cast<float>(kMaxHP);
+    int power = 0; // 0..3000 (Lv.0 .. Lv.3)
 
     int32_t pat_idx = 0;
     int32_t frame_idx = 0;
@@ -204,15 +452,38 @@ struct Fighter {
 
     bool action_locked = false;
     bool move_has_hit = false;
+    int move_tier = 0; // 0=none, 1=light, 2=med, 3=heavy, 4=special, 5=super
+    int dash_frames = 0;
+    int dash_dir = 0; // +1 forward, -1 back
     int stun_frames = 0;
     int flash_frames = 0;
     bool flash_guard = false;
     bool mirror_tint = false;
 
+    // Combo tracking (when THIS fighter is hitting the opponent)
+    int combo_count = 0;
+    int combo_damage = 0;
+    int combo_display_timer = 0;
+
+    // 16-frame numpad directional input buffer (relative to facing: 6=fwd, 4=back, 2=down, 8=up)
+    static constexpr int kBufLen = 16;
+    int dir_buf[kBufLen] = {};
+    int dir_buf_head = 0;
+    int last_tap_dir = 0;
+    int last_tap_age = 99;
+    bool prev_fwd = false;
+    bool prev_back = false;
+
+    // Auto-discovered character-specific special & super pattern IDs
+    int32_t sp_qcf_id = 230;
+    int32_t sp_qcb_id = 231;
+    int32_t sp_dp_id  = 232;
+    int32_t super_id  = 259;
+
     int ai_timer = 0;
     int ai_action = 0;
 
-    // Misuzu's crow companion (Sora, pattern id=409)
+    // Misuzu's crow companion (Sora, authentic idle pat 400!)
     bool has_crow = false;
     int32_t crow_pat_idx = -1;
     int32_t crow_frame_idx = 0;
@@ -232,11 +503,47 @@ struct Fighter {
         voices.clear();
     }
 
-    bool load_character(SDL_Renderer* ren, const efz::CharacterEntry& entry, int idx, bool audio_ok,
-                        const ColorChoice& col) {
+    int32_t find_pattern_index(int32_t id) const {
+        for (size_t i = 0; i < pat.patterns.size(); ++i) {
+            if (pat.patterns[i].id == id) return static_cast<int32_t>(i);
+        }
+        return -1;
+    }
+
+    void discover_special_patterns() {
+        std::vector<std::pair<int32_t, int>> cands; // (id, max_dmg)
+        for (const auto& p : pat.patterns) {
+            if (p.id >= 230 && p.id <= 320) {
+                int md = 0;
+                for (const auto& f : p.frames) {
+                    if (!f.hitboxes.empty() && f.damage > md) md = f.damage;
+                }
+                if (md > 0) cands.push_back({p.id, md});
+            }
+        }
+        if (cands.empty()) {
+            sp_qcf_id = 202; sp_qcb_id = 203; sp_dp_id = 201; super_id = 203;
+            return;
+        }
+        sp_qcf_id = cands[0].first;
+        sp_qcb_id = (cands.size() > 1) ? cands[1].first : cands[0].first;
+        sp_dp_id  = (cands.size() > 2) ? cands[2].first : sp_qcb_id;
+        // Pick highest-damage or later special (>= 250) as Super
+        int32_t best_sup = cands.back().first;
+        int best_dmg = -1;
+        for (const auto& kv : cands) {
+            int score = kv.second + (kv.first >= 250 ? 25 : 0);
+            if (score >= best_dmg) { best_dmg = score; best_sup = kv.first; }
+        }
+        super_id = best_sup;
+    }
+
+    bool load_character(SDL_Renderer* ren, const efz::CharacterEntry& entry, int idx, int slot_in_grid,
+                        bool audio_ok, const ColorChoice& col) {
         destroy();
         char_name = entry.name;
         char_index = idx;
+        grid_slot = slot_in_grid;
         pack.sprites.clear();
         pat.patterns.clear();
 
@@ -260,18 +567,22 @@ struct Fighter {
             }
         }
 
+        discover_special_patterns();
+
         pat_idx = 0;
         frame_idx = 0;
         frame_timer = 0;
         action_locked = false;
         move_has_hit = false;
+        move_tier = 0;
         stun_frames = 0;
+        power = 0;
 
-        // Enable Misuzu's flying crow companion (pattern id=409)
+        // Authentic Misuzu flying crow companion (Sora: pat 400 is the true 6-frame hovering idle!)
         has_crow = false;
         crow_pat_idx = -1;
         if (to_lower_str(entry.name) == "misuzu") {
-            crow_pat_idx = find_pattern_index(409);
+            crow_pat_idx = find_pattern_index(400);
             if (crow_pat_idx >= 0) {
                 has_crow = true;
                 crow_frame_idx = 0;
@@ -282,7 +593,7 @@ struct Fighter {
         return true;
     }
 
-    void reset_round(float start_x, bool face_r) {
+    void reset_round(float start_x, bool face_r, bool reset_power = false) {
         x = start_x;
         y = static_cast<float>(kGroundY);
         vx = 0.0f;
@@ -291,22 +602,29 @@ struct Fighter {
         grounded = true;
         hp = kMaxHP;
         display_hp = static_cast<float>(kMaxHP);
+        if (reset_power) power = 0;
         action_locked = false;
         move_has_hit = false;
+        move_tier = 0;
+        dash_frames = 0;
+        dash_dir = 0;
         stun_frames = 0;
         flash_frames = 0;
-        crow_x = start_x + (face_r ? -62.0f : 62.0f);
-        crow_y = static_cast<float>(kGroundY) - 148.0f;
+        combo_count = 0;
+        combo_damage = 0;
+        combo_display_timer = 0;
+        for (int i = 0; i < kBufLen; ++i) dir_buf[i] = 5;
+        dir_buf_head = 0;
+        last_tap_dir = 0;
+        last_tap_age = 99;
+        prev_fwd = false;
+        prev_back = false;
+        crow_x = start_x + (face_r ? -56.0f : 56.0f);
+        crow_y = static_cast<float>(kGroundY) - 134.0f;
         crow_frame_idx = 0;
         crow_timer = 0;
+        crow_tick = 0;
         set_pattern_by_id(0, false);
-    }
-
-    int32_t find_pattern_index(int32_t id) const {
-        for (size_t i = 0; i < pat.patterns.size(); ++i) {
-            if (pat.patterns[i].id == id) return static_cast<int32_t>(i);
-        }
-        return -1;
     }
 
     int32_t find_attack_pattern(int32_t preferred_id) const {
@@ -330,6 +648,7 @@ struct Fighter {
         frame_timer = 0;
         action_locked = lock;
         move_has_hit = false;
+        if (!lock) move_tier = 0;
     }
 
     void set_pattern_by_id(int32_t id, bool lock = false) {
@@ -398,87 +717,245 @@ struct Fighter {
         return (facing_right && in.left) || (!facing_right && in.right);
     }
 
-    void take_hit(int dmg, bool guarded, float attacker_x, const SoundBank& sounds, bool infinite_hp) {
-        int final_dmg = guarded ? std::max(5, dmg / 5) : std::max(25, dmg * 2);
+    int encode_numpad(const InputState& in) const {
+        int hx = (in.right ? 1 : 0) - (in.left ? 1 : 0);
+        if (!facing_right) hx = -hx; // +1 = forward, -1 = back
+        int hy = (in.up ? 1 : 0) - (in.down ? 1 : 0);
+        if (hy < 0) return (hx < 0) ? 1 : ((hx > 0) ? 3 : 2);
+        if (hy > 0) return (hx < 0) ? 7 : ((hx > 0) ? 9 : 8);
+        return (hx < 0) ? 4 : ((hx > 0) ? 6 : 5);
+    }
+
+    bool match_motion(const int* seq, int len) const {
+        // Walk backwards from most recent buffered direction
+        int s = len - 1;
+        for (int age = 0; age < kBufLen && s >= 0; ++age) {
+            int idx = (dir_buf_head - 1 - age + kBufLen * 2) % kBufLen;
+            int d = dir_buf[idx];
+            if (d == seq[s]) {
+                s--;
+            }
+        }
+        return s < 0;
+    }
+
+    void add_power(int delta) {
+        power = std::max(0, std::min(3000, power + delta));
+    }
+
+    int take_hit(int dmg, bool guarded, int atk_tier, float attacker_x, const SoundBank& sounds, bool infinite_hp) {
+        float scale = (atk_tier == 5) ? 2.8f : ((atk_tier == 4) ? 2.2f : 1.9f);
+        int raw = std::max(24, static_cast<int>(static_cast<float>(dmg) * scale));
+        int final_dmg = guarded ? std::max(5, raw / 6) : raw;
         if (!infinite_hp) {
             hp = std::max(0, hp - final_dmg);
         }
+        add_power(guarded ? 65 : 95);
+
         float push_dir = (x >= attacker_x) ? 1.0f : -1.0f;
-        vx = push_dir * (guarded ? 4.0f : 6.5f);
+        vx = push_dir * (guarded ? 4.2f : (atk_tier >= 3 ? 7.8f : 5.8f));
         action_locked = true;
         move_has_hit = true;
+        move_tier = 0;
+        dash_frames = 0;
         flash_frames = 8;
         flash_guard = guarded;
 
         if (hp <= 0) {
-            stun_frames = 60;
-            vy = -7.0f;
+            stun_frames = 65;
+            vy = -7.5f;
             grounded = false;
             set_pattern_by_id(50, true);
             sounds.play(sounds.se_ko);
         } else if (guarded) {
-            stun_frames = 12;
+            stun_frames = (atk_tier >= 3) ? 14 : 10;
             set_pattern_by_id(68, true);
             sounds.play(sounds.se_guard);
         } else {
-            stun_frames = 18;
+            stun_frames = (atk_tier >= 4) ? 22 : ((atk_tier == 3) ? 20 : 15);
+            if (!grounded || atk_tier == 5) {
+                vy = -5.5f;
+                grounded = false;
+            }
             set_pattern_by_id(50, true);
-            sounds.play((dmg >= 40 && sounds.se_hit_heavy) ? sounds.se_hit_heavy : sounds.se_hit_light);
+            sounds.play((dmg >= 40 || atk_tier >= 3) && sounds.se_hit_heavy ? sounds.se_hit_heavy : sounds.se_hit_light);
         }
+        return final_dmg;
     }
 
-    void update(const InputState& in, float opponent_x, bool round_over) {
+    void update(const InputState& in, float opponent_x, bool round_over,
+                EffectSystem& fx, int& super_freeze) {
         if (pat.patterns.empty()) return;
 
         if (display_hp > static_cast<float>(hp)) {
-            display_hp = std::max(static_cast<float>(hp), display_hp - 5.0f);
+            display_hp = std::max(static_cast<float>(hp), display_hp - 4.5f);
         }
         if (flash_frames > 0) flash_frames--;
+        if (combo_display_timer > 0) {
+            combo_display_timer--;
+            if (combo_display_timer == 0) {
+                combo_count = 0;
+                combo_damage = 0;
+            }
+        }
+
+        // Record numpad direction & double-tap dash detector
+        int np = encode_numpad(in);
+        dir_buf[dir_buf_head] = np;
+        dir_buf_head = (dir_buf_head + 1) % kBufLen;
+
+        bool cur_fwd  = (facing_right && in.right) || (!facing_right && in.left);
+        bool cur_back = (facing_right && in.left)  || (!facing_right && in.right);
+        if (last_tap_age < 99) last_tap_age++;
+        bool dbl_fwd = false, dbl_back = false;
+        if (cur_fwd && !prev_fwd) {
+            if (last_tap_dir == 1 && last_tap_age <= 14) dbl_fwd = true;
+            last_tap_dir = 1;
+            last_tap_age = 0;
+        }
+        if (cur_back && !prev_back) {
+            if (last_tap_dir == -1 && last_tap_age <= 14) dbl_back = true;
+            last_tap_dir = -1;
+            last_tap_age = 0;
+        }
+        prev_fwd = cur_fwd;
+        prev_back = cur_back;
+
+        bool any_atk = in.btn_a || in.btn_b || in.btn_c || in.btn_d || in.btn_sp;
+
+        auto try_launch_attack = [&](bool is_cancel) -> bool {
+            if (!any_atk) return false;
+
+            // Check Super Move (power >= 1000): R + C/D, or 236 + D/sp
+            static constexpr int kQCF[3] = {2, 3, 6};
+            static constexpr int kQCB[3] = {2, 1, 4};
+            static constexpr int kDP[3]  = {6, 2, 3};
+            bool m_qcf = match_motion(kQCF, 3);
+            bool m_qcb = match_motion(kQCB, 3);
+            bool m_dp  = match_motion(kDP, 3);
+
+            int wanted_tier = 0;
+            int32_t atk_id = 200;
+            size_t voice_slot = 0;
+            float launch_vx = 0.0f;
+
+            if (grounded && power >= 1000 &&
+                ((in.btn_sp && (in.btn_c || in.btn_d)) || (m_qcf && in.btn_d))) {
+                wanted_tier = 5;
+                atk_id = super_id;
+                voice_slot = 4;
+                launch_vx = facing_right ? 4.5f : -4.5f;
+            } else if (grounded && (m_dp || (in.btn_sp && in.up))) {
+                wanted_tier = 4;
+                atk_id = sp_dp_id;
+                voice_slot = 3;
+                launch_vx = facing_right ? 3.2f : -3.2f;
+            } else if (grounded && (m_qcf || (in.btn_sp && cur_fwd) || in.btn_sp)) {
+                wanted_tier = 4;
+                atk_id = sp_qcf_id;
+                voice_slot = 3;
+                launch_vx = facing_right ? 4.0f : -4.0f;
+            } else if (grounded && (m_qcb || (in.btn_sp && cur_back))) {
+                wanted_tier = 4;
+                atk_id = sp_qcb_id;
+                voice_slot = 3;
+                launch_vx = facing_right ? 2.5f : -2.5f;
+            } else if (!grounded) {
+                // Air normals: j.A (206), j.B (207), j.C (208)
+                if (in.btn_a) { wanted_tier = 1; atk_id = 206; voice_slot = 0; }
+                else if (in.btn_b) { wanted_tier = 2; atk_id = 207; voice_slot = 1; }
+                else { wanted_tier = 3; atk_id = 208; voice_slot = 2; }
+            } else if (in.down) {
+                // Crouching normals: 2A (204), 2B (205), 2C (205/202)
+                if (in.btn_a) { wanted_tier = 1; atk_id = 204; voice_slot = 0; }
+                else if (in.btn_b) { wanted_tier = 2; atk_id = 205; voice_slot = 1; }
+                else { wanted_tier = 3; atk_id = (find_pattern_index(205) >= 0) ? 205 : 202; voice_slot = 2; }
+            } else {
+                // Standing normals: 5A (200), 5B (201), 5C (202), 5D (203)
+                if (in.btn_a) { wanted_tier = 1; atk_id = 200; voice_slot = 0; }
+                else if (in.btn_b) { wanted_tier = 2; atk_id = 201; voice_slot = 1; }
+                else if (in.btn_c) { wanted_tier = 3; atk_id = 202; voice_slot = 2; }
+                else { wanted_tier = 3; atk_id = 203; voice_slot = 3; }
+            }
+
+            if (is_cancel && wanted_tier <= move_tier) return false;
+
+            if (wanted_tier == 5) {
+                power -= 1000;
+                super_freeze = 14;
+                fx.spawn_spark(1, x, y - 95.0f, facing_right); // Huge blue-white Super Flash!
+            } else if (wanted_tier == 4) {
+                add_power(45);
+            }
+
+            if (grounded) vx = launch_vx;
+            dash_frames = 0;
+            move_tier = wanted_tier;
+            set_pattern_by_index(find_attack_pattern(atk_id), true);
+            play_voice(voice_slot);
+            return true;
+        };
 
         if (stun_frames > 0) {
             stun_frames--;
-            vx *= 0.85f;
+            vx *= 0.86f;
             if (stun_frames == 0 && hp > 0) {
                 action_locked = false;
+                move_tier = 0;
                 set_pattern_by_id(0, false);
+            }
+        } else if (!round_over && action_locked && move_has_hit && move_tier > 0 && move_tier < 5 && any_atk) {
+            // Chain Combo Cancel (Gatling: Light -> Medium -> Heavy -> Special -> Super)!
+            try_launch_attack(true);
+        } else if (!round_over && dash_frames > 0) {
+            dash_frames--;
+            vx = static_cast<float>(dash_dir) * (facing_right ? 1.0f : -1.0f) * (dash_dir > 0 ? 7.4f : 6.2f);
+            if (any_atk && dash_dir > 0) {
+                try_launch_attack(false);
+            } else if (in.up && grounded && dash_dir > 0) {
+                // Dash-jump momentum!
+                dash_frames = 0;
+                vy = -11.2f;
+                vx = facing_right ? 5.2f : -5.2f;
+                grounded = false;
+                set_pattern_by_id(9, false);
+            } else if (dash_frames == 0) {
+                vx *= 0.4f;
+                if (grounded) set_pattern_by_id(0, false);
             }
         } else if (!round_over && !action_locked) {
             if (grounded) {
                 facing_right = (opponent_x >= x);
             }
 
-            if (in.btn_a || in.btn_b || in.btn_c || in.btn_d) {
-                vx = 0.0f;
-                int32_t atk_id = 200;
-                size_t voice_slot = 0;
-                if (in.down && grounded) {
-                    atk_id = (in.btn_c || in.btn_d) ? 205 : 204;
-                    voice_slot = 1;
-                } else if (in.btn_a) {
-                    atk_id = 200; voice_slot = 0;
-                } else if (in.btn_b) {
-                    atk_id = 201; voice_slot = 1;
-                } else if (in.btn_c) {
-                    atk_id = 202; voice_slot = 2;
-                } else {
-                    atk_id = 203; voice_slot = 3;
-                }
-                set_pattern_by_index(find_attack_pattern(atk_id), true);
-                play_voice(voice_slot);
+            if (try_launch_attack(false)) {
+                // Attack started
             } else if (grounded) {
-                if (in.up) {
-                    vy = -10.5f;
-                    vx = in.right ? 3.0f : (in.left ? -3.0f : 0.0f);
+                bool want_fwd_dash  = dbl_fwd || (in.btn_dash && !cur_back);
+                bool want_back_dash = dbl_back || (in.btn_dash && cur_back);
+                if (want_fwd_dash) {
+                    dash_frames = 14;
+                    dash_dir = 1;
+                    set_pattern_by_id(4, false);
+                    fx.spawn_spark(8, x, static_cast<float>(kGroundY) - 6.0f, facing_right);
+                } else if (want_back_dash) {
+                    dash_frames = 12;
+                    dash_dir = -1;
+                    set_pattern_by_id(5, false);
+                    fx.spawn_spark(8, x, static_cast<float>(kGroundY) - 6.0f, !facing_right);
+                } else if (in.up) {
+                    vy = -10.8f;
+                    vx = in.right ? 3.4f : (in.left ? -3.4f : 0.0f);
                     grounded = false;
                     set_pattern_by_id(9, false);
                 } else if (in.down) {
                     vx = 0.0f;
                     set_pattern_by_id(3, false);
                 } else if (in.right) {
-                    vx = 3.2f;
+                    vx = 3.4f;
                     set_pattern_by_id(facing_right ? 1 : 2, false);
                 } else if (in.left) {
-                    vx = -3.2f;
+                    vx = -3.4f;
                     set_pattern_by_id(facing_right ? 2 : 1, false);
                 } else {
                     vx = 0.0f;
@@ -486,31 +963,35 @@ struct Fighter {
                 }
             }
         } else {
-            vx *= 0.85f;
+            if (grounded) vx *= 0.84f;
         }
 
         x += vx;
         if (!grounded) {
             y += vy;
-            vy += 0.55f;
+            vy += 0.56f;
             if (y >= static_cast<float>(kGroundY)) {
                 y = static_cast<float>(kGroundY);
                 vy = 0.0f;
                 grounded = true;
-                if (!action_locked && stun_frames == 0) set_pattern_by_id(0, false);
+                if (stun_frames == 0) {
+                    action_locked = false;
+                    move_tier = 0;
+                    set_pattern_by_id(0, false);
+                }
             }
         }
 
         if (x < 48.0f) x = 48.0f;
         if (x > kLogicalW - 48.0f) x = kLogicalW - 48.0f;
 
-        // Update Misuzu's crow companion (smooth hover behind shoulder)
+        // Authentic Misuzu crow companion (Sora: pat 400 smooth 6-frame wingbeat behind head)
         if (has_crow && crow_pat_idx >= 0) {
             crow_tick++;
-            float target_cx = x + (facing_right ? -62.0f : 62.0f);
-            float target_cy = y - 148.0f + std::sin(static_cast<float>(crow_tick) * 0.08f) * 10.0f;
-            crow_x += (target_cx - crow_x) * 0.09f;
-            crow_y += (target_cy - crow_y) * 0.09f;
+            float target_cx = x + (facing_right ? -56.0f : 56.0f);
+            float target_cy = y - 134.0f + std::sin(static_cast<float>(crow_tick) * 0.055f) * 5.0f;
+            crow_x += (target_cx - crow_x) * 0.075f;
+            crow_y += (target_cy - crow_y) * 0.075f;
             const auto& canim = pat.patterns[static_cast<size_t>(crow_pat_idx)];
             if (!canim.frames.empty()) {
                 int32_t cdur = std::max<int32_t>(1, canim.frames[static_cast<size_t>(crow_frame_idx)].duration);
@@ -535,7 +1016,8 @@ struct Fighter {
                     frame_idx = static_cast<int32_t>(anim.frames.size()) - 1;
                 } else if (action_locked) {
                     action_locked = false;
-                    set_pattern_by_id(0, false);
+                    move_tier = 0;
+                    set_pattern_by_id(grounded ? 0 : 9, false);
                 } else {
                     frame_idx = 0;
                 }
@@ -544,6 +1026,7 @@ struct Fighter {
     }
 
     void render(SDL_Renderer* ren, bool show_boxes) const {
+        // Render Misuzu's crow (Sora) using exact frame origin_x / origin_y (zero wing-flap jitter!)
         if (has_crow && crow_pat_idx >= 0) {
             const auto& canim = pat.patterns[static_cast<size_t>(crow_pat_idx)];
             if (!canim.frames.empty()) {
@@ -553,12 +1036,11 @@ struct Fighter {
                     SDL_Texture* ctex = textures[static_cast<size_t>(cf.image_index)];
                     int cw = 0, ch = 0;
                     SDL_QueryTexture(ctex, nullptr, nullptr, &cw, &ch);
-                    SDL_Rect cdst{
-                        static_cast<int>(crow_x) - cw,
-                        static_cast<int>(crow_y) - ch,
-                        cw * kScale,
-                        ch * kScale
-                    };
+                    int cdx = facing_right
+                        ? static_cast<int>(crow_x) - cf.origin_x * kScale
+                        : static_cast<int>(crow_x) - (cw - cf.origin_x) * kScale;
+                    int cdy = static_cast<int>(crow_y) - cf.origin_y * kScale;
+                    SDL_Rect cdst{cdx, cdy, cw * kScale, ch * kScale};
                     SDL_RendererFlip cflip = facing_right ? SDL_FLIP_NONE : SDL_FLIP_HORIZONTAL;
                     SDL_RenderCopyEx(ren, ctex, nullptr, &cdst, 0.0, nullptr, cflip);
                 }
@@ -608,51 +1090,80 @@ InputState compute_ai_input(Fighter& ai, const Fighter& target) {
     float dist = target.x - ai.x;
     float adist = std::fabs(dist);
 
+    // Chain cancel on hit!
+    if (ai.action_locked && ai.move_has_hit && ai.move_tier > 0 && ai.move_tier < 4 && (std::rand() % 100) < 42) {
+        if (ai.move_tier == 1) in.btn_b = true;
+        else if (ai.move_tier == 2) in.btn_c = true;
+        else if (ai.move_tier == 3) in.btn_sp = true;
+        return in;
+    }
+
     if (ai.ai_timer <= 0) {
-        ai.ai_timer = 18 + (std::rand() % 28);
+        ai.ai_timer = 14 + (std::rand() % 24);
         int r = std::rand() % 100;
-        if (adist > 135.0f) {
-            ai.ai_action = (r < 75) ? 1 : 0;
-        } else if (adist < 95.0f) {
-            if (r < 35) ai.ai_action = 3;
-            else if (r < 60) ai.ai_action = 4;
-            else if (r < 80) ai.ai_action = 2;
-            else ai.ai_action = 5;
+        if (adist > 180.0f) {
+            if (r < 35) ai.ai_action = 6;      // forward dash
+            else if (r < 80) ai.ai_action = 1; // walk forward
+            else ai.ai_action = 7;             // jump forward
+        } else if (adist < 98.0f) {
+            if (r < 28) ai.ai_action = 3;      // light
+            else if (r < 52) ai.ai_action = 4; // med/heavy
+            else if (r < 68) ai.ai_action = 5; // crouch kick
+            else if (r < 82) ai.ai_action = 8; // special / super
+            else ai.ai_action = 2;             // retreat
         } else {
-            if (r < 40) ai.ai_action = 1;
-            else if (r < 70) ai.ai_action = 4;
+            if (r < 32) ai.ai_action = 1;
+            else if (r < 58) ai.ai_action = 4;
+            else if (r < 75) ai.ai_action = 8;
+            else if (r < 88) ai.ai_action = 7;
             else ai.ai_action = 2;
         }
     }
     ai.ai_timer--;
 
-    if (target.action_locked && adist < 140.0f && (ai.ai_timer % 3 != 0)) {
+    // Reactive blocking
+    if (target.action_locked && adist < 145.0f && (ai.ai_timer % 3 != 0)) {
         if (dist > 0) in.left = true;
         else in.right = true;
         return in;
     }
 
+    // Air attack if jumping close
+    if (!ai.grounded && adist < 120.0f && ai.vy > -1.0f && (std::rand() % 6 == 0)) {
+        in.btn_b = true;
+        return in;
+    }
+
     switch (ai.ai_action) {
         case 1:
-            if (dist > 0) in.right = true;
-            else in.left = true;
+            if (dist > 0) in.right = true; else in.left = true;
             break;
         case 2:
-            if (dist > 0) in.left = true;
-            else in.right = true;
+            if (dist > 0) in.left = true; else in.right = true;
             break;
         case 3:
-            in.btn_a = true;
-            ai.ai_action = 0;
+            in.btn_a = true; ai.ai_action = 0;
             break;
         case 4:
-            if (std::rand() % 2 == 0) in.btn_b = true;
-            else in.btn_c = true;
+            if (std::rand() % 2 == 0) in.btn_b = true; else in.btn_c = true;
             ai.ai_action = 0;
             break;
         case 5:
-            in.down = true;
-            in.btn_c = true;
+            in.down = true; in.btn_c = true; ai.ai_action = 0;
+            break;
+        case 6:
+            in.btn_dash = true;
+            if (dist > 0) in.right = true; else in.left = true;
+            ai.ai_action = 0;
+            break;
+        case 7:
+            in.up = true;
+            if (dist > 0) in.right = true; else in.left = true;
+            ai.ai_action = 0;
+            break;
+        case 8:
+            in.btn_sp = true;
+            if (ai.power >= 1000 && (std::rand() % 3 == 0)) in.btn_c = true;
             ai.ai_action = 0;
             break;
         default:
@@ -682,7 +1193,7 @@ void resolve_pushboxes(Fighter& p1, Fighter& p2) {
 }
 
 bool check_attack_hit(Fighter& atk, Fighter& def, const InputState& def_in,
-                      const SoundBank& sounds, int& hitstop, bool infinite_hp) {
+                      const SoundBank& sounds, EffectSystem& fx, int& hitstop, bool infinite_hp) {
     if (atk.move_has_hit || def.hp <= 0) return false;
     const efz::PatFrame* af = atk.current_frame();
     const efz::PatFrame* df = def.current_frame();
@@ -700,8 +1211,38 @@ bool check_attack_hit(Fighter& atk, Fighter& def, const InputState& def_in,
             if (rects_overlap(a_rc, d_rc)) {
                 atk.move_has_hit = true;
                 bool guarded = def.grounded && !def.action_locked && def.is_holding_back(def_in);
-                def.take_hit(af->damage, guarded, atk.x, sounds, infinite_hp);
-                hitstop = guarded ? 3 : 5;
+                int dealt = def.take_hit(af->damage, guarded, atk.move_tier, atk.x, sounds, infinite_hp);
+                atk.add_power(guarded ? 70 : 120);
+
+                // Exact world intersection center for hit/guard spark
+                int ix1 = std::max(a_rc.x, d_rc.x);
+                int iy1 = std::max(a_rc.y, d_rc.y);
+                int ix2 = std::min(a_rc.x + a_rc.w, d_rc.x + d_rc.w);
+                int iy2 = std::min(a_rc.y + a_rc.h, d_rc.y + d_rc.h);
+                float sx = static_cast<float>((ix1 + ix2) / 2);
+                float sy = static_cast<float>((iy1 + iy2) / 2);
+
+                if (guarded) {
+                    fx.spawn_spark(14, sx, sy, atk.facing_right); // Blue guard spark
+                    hitstop = 4;
+                } else {
+                    int32_t spark_pat = 11;
+                    if (atk.move_tier >= 4) spark_pat = 0;       // Blue burst for special/super
+                    else if (atk.move_tier == 3) spark_pat = 13; // Heavy crimson slash spark
+                    else if (atk.move_tier == 2) spark_pat = 12; // Medium hit spark
+                    fx.spawn_spark(spark_pat, sx, sy, atk.facing_right);
+                    hitstop = (atk.move_tier >= 3) ? 7 : 5;
+
+                    // Update combo counter
+                    if (def.stun_frames > 0 && atk.combo_display_timer > 0) {
+                        atk.combo_count++;
+                        atk.combo_damage += dealt;
+                    } else {
+                        atk.combo_count = 1;
+                        atk.combo_damage = dealt;
+                    }
+                    atk.combo_display_timer = 75;
+                }
                 return true;
             }
         }
@@ -709,156 +1250,151 @@ bool check_attack_hit(Fighter& atk, Fighter& def, const InputState& def_in,
     return false;
 }
 
-struct AnnouncerSystem {
-    efz::PatFile pat;
-    std::vector<SDL_Texture*> textures; // indexed by effect image_index (sparse, only banner frames allocated)
+void draw_hud(SDL_Renderer* ren, SDL_Texture* tex_obj, SDL_Texture* tex_csel_ob,
+              const Fighter& p1, const Fighter& p2, int p1_wins, int p2_wins, int cur_fps) {
+    // 1. Small 1P & 2P corner portraits behind top metal frame (cropped cleanly from chr_sel_ob.dat)
+    if (tex_csel_ob) {
+        auto draw_corner_ico = [&](int slot, int dst_x, bool flip_h) {
+            if (slot < 0 || slot >= 24 || slot == 22) return;
+            int r = slot / 3;
+            int c = slot % 3;
+            int base_x = (r % 2 == 0) ? 9 : 3;
+            // Crop 2px inside icon border to remove magenta slant edge
+            SDL_Rect src{base_x + c * 40 + 2, 10 + r * 26 + 2, 34, 20};
+            SDL_Rect dst{dst_x, 30, 68, 40};
+            SDL_RenderCopyEx(ren, tex_csel_ob, &src, &dst, 0.0, nullptr,
+                             flip_h ? SDL_FLIP_HORIZONTAL : SDL_FLIP_NONE);
+        };
+        draw_corner_ico(p1.grid_slot, 0, false);
+        draw_corner_ico(p2.grid_slot, kLogicalW - 68, true);
+    }
 
-    // Round intro sequence: pat 21 (ROUND) -> pat 22 (GET READY? + subtitle) -> pat 25 (ATTACK!!)
-    int seq_stage = 0; // 0=ROUND, 1=GET READY, 2=ATTACK!!, 3=DONE
-    int32_t cur_pat_id = -1;
-    int32_t frame_idx = 0;
-    int32_t timer = 0;
-    bool active = false;
+    if (!tex_obj) return;
 
-    void load(SDL_Renderer* ren, const std::string& data_root) {
-        std::string dat_path = efz::resolve_path_ci(data_root, "SYSTEM/EFFECT/effect.dat");
-        std::string pat_path = efz::resolve_path_ci(data_root, "SYSTEM/EFFECT/effect.pat");
-        efz::SpritePack sp;
-        if (!efz::load_pat(pat_path, pat)) return;
-        if (!efz::load_sprite_dat(dat_path, sp, 0, nullptr, 81)) return;
+    // 2. Original top metal HP frame + center FPS trapezoid (320x42 -> 640x84) drawn FIRST!
+    SDL_Rect top_src{0, 0, 320, 42};
+    SDL_Rect top_dst{0, 0, kLogicalW, 84};
+    SDL_RenderCopy(ren, tex_obj, &top_src, &top_dst);
 
-        textures.assign(sp.sprites.size(), nullptr);
-        const int32_t needed_ids[] = {21, 22, 25, 27};
-        for (int32_t pid : needed_ids) {
-            const efz::PatAnimation* anim = pat.find_by_id(pid);
-            if (!anim) continue;
-            for (const auto& f : anim->frames) {
-                if (f.image_index >= 0 && static_cast<size_t>(f.image_index) < sp.sprites.size() &&
-                    !textures[static_cast<size_t>(f.image_index)]) {
-                    textures[static_cast<size_t>(f.image_index)] =
-                        create_texture_from_raw(ren, sp.sprites[static_cast<size_t>(f.image_index)]);
-                }
-            }
+    // 3. Original EFZ HP bars drawn ON TOP of the dark crosshatch inner slots!
+    // Left inner slot: x=34..274 (w=240), y=36..48 (h=12) — drains left->center
+    // Right inner slot: x=366..606 (w=240), y=36..48 (h=12) — drains right->center
+    constexpr int bar_w = 240;
+    constexpr int bar_h = 12;
+    constexpr int bar_y = 36;
+    constexpr int p1_x = 34;
+    constexpr int p2_x = 366;
+
+    // P1 HP (120px left half of object.dat gradient: orange outside -> red center)
+    {
+        int red_w = static_cast<int>((p1.display_hp / static_cast<float>(kMaxHP)) * bar_w);
+        int cur_w = static_cast<int>((static_cast<float>(p1.hp) / static_cast<float>(kMaxHP)) * bar_w);
+        if (red_w > 0) {
+            int sw = std::max(1, red_w / 2);
+            SDL_Rect src_red{120 - sw, 85, sw, 6};
+            SDL_Rect dst_red{p1_x + (bar_w - red_w), bar_y, red_w, bar_h};
+            SDL_RenderCopy(ren, tex_obj, &src_red, &dst_red);
+        }
+        if (cur_w > 0) {
+            int sw = std::max(1, cur_w / 2);
+            SDL_Rect src_hp{120 - sw, 73, sw, 6};
+            SDL_Rect dst_hp{p1_x + (bar_w - cur_w), bar_y, cur_w, bar_h};
+            SDL_RenderCopy(ren, tex_obj, &src_hp, &dst_hp);
         }
     }
 
-    void destroy() {
-        for (SDL_Texture* t : textures) if (t) SDL_DestroyTexture(t);
-        textures.clear();
-    }
-
-    void start_round_intro() {
-        seq_stage = 0;
-        cur_pat_id = 21; // ROUND
-        frame_idx = 0;
-        timer = 0;
-        active = !textures.empty();
-    }
-
-    void start_ko() {
-        seq_stage = 10;
-        cur_pat_id = 27; // K.O.
-        frame_idx = 0;
-        timer = 0;
-        active = !textures.empty();
-    }
-
-    bool locks_combat() const {
-        return active && (seq_stage == 0 || seq_stage == 1);
-    }
-
-    void update() {
-        if (!active) return;
-        const efz::PatAnimation* anim = pat.find_by_id(cur_pat_id);
-        if (!anim || anim->frames.empty()) { active = false; return; }
-        int32_t dur = std::max<int32_t>(1, anim->frames[static_cast<size_t>(frame_idx)].duration);
-        timer++;
-        if (timer >= dur) {
-            timer = 0;
-            frame_idx++;
-            if (frame_idx >= static_cast<int32_t>(anim->frames.size())) {
-                if (seq_stage == 0) {
-                    seq_stage = 1; cur_pat_id = 22; frame_idx = 0; // GET READY? + subtitle
-                } else if (seq_stage == 1) {
-                    seq_stage = 2; cur_pat_id = 25; frame_idx = 0; // ATTACK!!
-                } else {
-                    active = false;
-                }
-            }
+    // P2 HP (120px right half of object.dat gradient: red center -> orange outside)
+    {
+        int red_w = static_cast<int>((p2.display_hp / static_cast<float>(kMaxHP)) * bar_w);
+        int cur_w = static_cast<int>((static_cast<float>(p2.hp) / static_cast<float>(kMaxHP)) * bar_w);
+        if (red_w > 0) {
+            int sw = std::max(1, red_w / 2);
+            SDL_Rect src_red{120, 85, sw, 6};
+            SDL_Rect dst_red{p2_x, bar_y, red_w, bar_h};
+            SDL_RenderCopy(ren, tex_obj, &src_red, &dst_red);
+        }
+        if (cur_w > 0) {
+            int sw = std::max(1, cur_w / 2);
+            SDL_Rect src_hp{120, 73, sw, 6};
+            SDL_Rect dst_hp{p2_x, bar_y, cur_w, bar_h};
+            SDL_RenderCopy(ren, tex_obj, &src_hp, &dst_hp);
         }
     }
 
-    void render(SDL_Renderer* ren) const {
-        if (!active) return;
-        const efz::PatAnimation* anim = pat.find_by_id(cur_pat_id);
-        if (!anim || anim->frames.empty()) return;
-        const auto& f = anim->frames[static_cast<size_t>(frame_idx)];
-        if (f.image_index < 0 || static_cast<size_t>(f.image_index) >= textures.size()) return;
-        SDL_Texture* tex = textures[static_cast<size_t>(f.image_index)];
-        if (!tex) return;
-        int w = 0, h = 0;
-        SDL_QueryTexture(tex, nullptr, nullptr, &w, &h);
-        SDL_Rect dst{
-            (kLogicalW - w * kScale) / 2,
-            (kLogicalH - h * kScale) / 2 - 20,
-            w * kScale,
-            h * kScale
-        };
-        SDL_RenderCopy(ren, tex, nullptr, &dst);
+    // 4. Live FPS digits inside center hex above "FPS" (object.dat y=235..243, 8px per digit)
+    {
+        int fps_clamped = std::max(0, std::min(99, cur_fps));
+        int d_tens = fps_clamped / 10;
+        int d_ones = fps_clamped % 10;
+        SDL_Rect s1{d_tens * 8, 235, 8, 9};
+        SDL_Rect s2{d_ones * 8, 235, 8, 9};
+        SDL_Rect o1{304, 18, 16, 18};
+        SDL_Rect o2{320, 18, 16, 18};
+        SDL_RenderCopy(ren, tex_obj, &s1, &o1);
+        SDL_RenderCopy(ren, tex_obj, &s2, &o2);
     }
-};
 
-void draw_hud(SDL_Renderer* ren, SDL_Texture* tex_obj, const Fighter& p1, const Fighter& p2, bool p2_ai, int ko_timer) {
-    (void)p2_ai;
-    (void)ko_timer;
-    if (tex_obj) {
-        // Original EFZ top HP bar fill (yellow-orange active + red trailing) inside top frame
-        constexpr int bar_w = 240;
-        constexpr int bar_h = 16;
-        constexpr int bar_y = 20;
-        constexpr int p1_x = 34;
-        constexpr int p2_x = kLogicalW - 34 - bar_w;
+    // 5. Best-of-3 Round Win Diamonds (exact crops: RedDia x=76..82, BlkDia x=83..89)
+    SDL_Rect dia_red{76, 147, 7, 13};
+    SDL_Rect dia_blk{83, 147, 7, 13};
+    SDL_Rect d1a{268, 52, 14, 26}, d1b{286, 52, 14, 26};
+    SDL_Rect d2a{340, 52, 14, 26}, d2b{358, 52, 14, 26};
+    SDL_RenderCopy(ren, tex_obj, (p1_wins >= 2) ? &dia_red : &dia_blk, &d1a);
+    SDL_RenderCopy(ren, tex_obj, (p1_wins >= 1) ? &dia_red : &dia_blk, &d1b);
+    SDL_RenderCopy(ren, tex_obj, (p2_wins >= 1) ? &dia_red : &dia_blk, &d2a);
+    SDL_RenderCopy(ren, tex_obj, (p2_wins >= 2) ? &dia_red : &dia_blk, &d2b);
 
-        auto draw_grad_bar = [&](int x, int hp, float disp_hp, bool from_right) {
-            int red_w = static_cast<int>((disp_hp / static_cast<float>(kMaxHP)) * bar_w);
-            int cur_w = static_cast<int>((static_cast<float>(hp) / static_cast<float>(kMaxHP)) * bar_w);
-            if (red_w > 0) {
-                SDL_Rect src_red{0, 88, 240, 8};
-                SDL_Rect dst_red = from_right
-                    ? SDL_Rect{x + (bar_w - red_w), bar_y, red_w, bar_h}
-                    : SDL_Rect{x, bar_y, red_w, bar_h};
-                SDL_RenderCopy(ren, tex_obj, &src_red, &dst_red);
-            }
-            if (cur_w > 0) {
-                SDL_Rect src_hp{0, 74, 240, 10};
-                SDL_Rect dst_hp = from_right
-                    ? SDL_Rect{x + (bar_w - cur_w), bar_y, cur_w, bar_h}
-                    : SDL_Rect{x, bar_y, cur_w, bar_h};
-                SDL_RenderCopy(ren, tex_obj, &src_hp, &dst_hp);
-            }
-        };
+    // 6. Combo Counter ("HIT!" + big bitmap digits when combo >= 2)
+    auto draw_combo = [&](const Fighter& f, int base_x) {
+        if (f.combo_count < 2 || f.combo_display_timer <= 0) return;
+        int c = std::min(99, f.combo_count);
+        int x_cur = base_x;
+        if (c >= 10) {
+            SDL_Rect ds{(c / 10) * 16, 210, 16, 17};
+            SDL_Rect dd{x_cur, 118, 28, 30};
+            SDL_RenderCopy(ren, tex_obj, &ds, &dd);
+            x_cur += 26;
+        }
+        {
+            SDL_Rect ds{(c % 10) * 16, 210, 16, 17};
+            SDL_Rect dd{x_cur, 118, 28, 30};
+            SDL_RenderCopy(ren, tex_obj, &ds, &dd);
+            x_cur += 30;
+        }
+        SDL_Rect hit_src{30, 175, 31, 18};
+        SDL_Rect hit_dst{x_cur, 124, 56, 30};
+        SDL_RenderCopy(ren, tex_obj, &hit_src, &hit_dst);
+    };
+    draw_combo(p1, 24);
+    draw_combo(p2, kLogicalW - 140);
 
-        draw_grad_bar(p1_x, p1.hp, p1.display_hp, true);
-        draw_grad_bar(p2_x, p2.hp, p2.display_hp, false);
+    // 7. Original bottom Super/IC gauge metal frame (320x31 -> 640x62 at y=418) + live meter fill
+    SDL_Rect bot_src{0, 42, 320, 31};
+    SDL_Rect bot_dst{0, kLogicalH - 62, kLogicalW, 62};
+    SDL_RenderCopy(ren, tex_obj, &bot_src, &bot_dst);
 
-        // Original top metal HP frame + center FPS trapezoid (320x42 -> 640x84)
-        SDL_Rect top_src{0, 0, 320, 42};
-        SDL_Rect top_dst{0, 0, kLogicalW, 84};
-        SDL_RenderCopy(ren, tex_obj, &top_src, &top_dst);
-
-        // Round victory diamonds under HP bar
-        SDL_Rect dia_empty{84, 148, 8, 12};
-        SDL_Rect d1a{242, 46, 16, 24}, d1b{260, 46, 16, 24};
-        SDL_Rect d2a{364, 46, 16, 24}, d2b{382, 46, 16, 24};
-        SDL_RenderCopy(ren, tex_obj, &dia_empty, &d1a);
-        SDL_RenderCopy(ren, tex_obj, &dia_empty, &d1b);
-        SDL_RenderCopy(ren, tex_obj, &dia_empty, &d2a);
-        SDL_RenderCopy(ren, tex_obj, &dia_empty, &d2b);
-
-        // Original bottom Super/IC gauge metal frame (320x31 -> 640x62)
-        SDL_Rect bot_src{0, 42, 320, 31};
-        SDL_Rect bot_dst{0, kLogicalH - 62, kLogicalW, 62};
-        SDL_RenderCopy(ren, tex_obj, &bot_src, &bot_dst);
+    constexpr int sup_max_w = 204;
+    // P1 Super gauge (left -> right)
+    if (p1.power > 0) {
+        int lv = p1.power / 1000;
+        int fill_w = (p1.power >= 3000) ? sup_max_w : ((p1.power % 1000) * sup_max_w) / 1000;
+        if (lv > 0 && fill_w < 20) fill_w = sup_max_w;
+        int sy = (lv >= 1) ? 127 : 115; // Bright cyan-white when Lv.1+ Super ready!
+        int sw = std::max(1, (fill_w * 108) / sup_max_w);
+        SDL_Rect ssrc{0, sy, sw, 5};
+        SDL_Rect sdst{66, 450, fill_w, 10};
+        SDL_RenderCopy(ren, tex_obj, &ssrc, &sdst);
+    }
+    // P2 Super gauge (right -> left)
+    if (p2.power > 0) {
+        int lv = p2.power / 1000;
+        int fill_w = (p2.power >= 3000) ? sup_max_w : ((p2.power % 1000) * sup_max_w) / 1000;
+        if (lv > 0 && fill_w < 20) fill_w = sup_max_w;
+        int sy = (lv >= 1) ? 127 : 115;
+        int sw = std::max(1, (fill_w * 108) / sup_max_w);
+        SDL_Rect ssrc{216 - sw, sy, sw, 5};
+        SDL_Rect sdst{kLogicalW - 66 - fill_w, 450, fill_w, 10};
+        SDL_RenderCopy(ren, tex_obj, &ssrc, &sdst);
     }
 }
 
@@ -899,7 +1435,7 @@ SDL_Texture* load_colored_portrait(SDL_Renderer* ren, const std::string& data_ro
     return load_ui_dat(ren, full, true, true, 0, 120, 140, true, col.slot, cpal);
 }
 
-InputState poll_pad_input(SDL_GameController* pad, bool prev_btns[4]) {
+InputState poll_pad_input(SDL_GameController* pad, bool prev_btns[6]) {
     InputState in;
     if (!pad) return in;
     Sint16 ax = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX);
@@ -909,17 +1445,21 @@ InputState poll_pad_input(SDL_GameController* pad, bool prev_btns[4]) {
     in.down  = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_DPAD_DOWN)  || ay > 12000;
     in.up    = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_DPAD_UP)    || ay < -12000;
 
-    bool cur[4] = {
+    bool cur[6] = {
         SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_Y) != 0,
         SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_X) != 0,
         SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_A) != 0,
-        SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_B) != 0
+        SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_B) != 0,
+        SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_LEFTSHOULDER) != 0,
+        SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) != 0
     };
-    in.btn_a = cur[0] && !prev_btns[0];
-    in.btn_b = cur[1] && !prev_btns[1];
-    in.btn_c = cur[2] && !prev_btns[2];
-    in.btn_d = cur[3] && !prev_btns[3];
-    for (int i = 0; i < 4; ++i) prev_btns[i] = cur[i];
+    in.btn_a    = cur[0] && !prev_btns[0];
+    in.btn_b    = cur[1] && !prev_btns[1];
+    in.btn_c    = cur[2] && !prev_btns[2];
+    in.btn_d    = cur[3] && !prev_btns[3];
+    in.btn_dash = cur[4] && !prev_btns[4];
+    in.btn_sp   = cur[5] && !prev_btns[5];
+    for (int i = 0; i < 6; ++i) prev_btns[i] = cur[i];
     return in;
 }
 
@@ -942,7 +1482,7 @@ int main(int argc, char* argv[]) {
     bool audio_ok = (Mix_OpenAudio(22050, AUDIO_S16SYS, 2, 1024) == 0);
 
     SDL_Window* win = SDL_CreateWindow(
-        "Eternal Fighter Zero - Switch Native Port v0.3.3",
+        "Eternal Fighter Zero - Switch Native Port v0.4",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         1280, 720,
 #ifdef __SWITCH__
@@ -991,8 +1531,8 @@ int main(int argc, char* argv[]) {
         ren, efz::resolve_path_ci(data_root, "SYSTEM/stage/all.dat"), true, true, 254, 0, 255, false);
     SDL_Texture* tex_obj = load_ui_dat(
         ren, efz::resolve_path_ci(data_root, "SYSTEM/object.dat"), true, true, 0, 120, 140, true);
-    AnnouncerSystem announcer;
-    announcer.load(ren, data_root);
+    EffectSystem fx;
+    fx.load(ren, data_root);
     SDL_Texture* tex_stage_preview = nullptr;
 
     auto load_stage_preview = [&](int idx) {
@@ -1043,8 +1583,11 @@ int main(int argc, char* argv[]) {
     int hitstop = 0;
     int ko_timer = 0;
 
-    bool prev_p1_btns[4] = {};
-    bool prev_p2_btns[4] = {};
+    bool prev_p1_btns[6] = {};
+    bool prev_p2_btns[6] = {};
+    int p1_wins = 0, p2_wins = 0, round_num = 1, super_freeze = 0;
+    Uint32 fps_last_tick = SDL_GetTicks();
+    int fps_frames = 0, cur_fps = 60;
     bool prev_zl = false, prev_zr = false;
     bool prev_dir[4] = {};
 
@@ -1082,11 +1625,18 @@ int main(int argc, char* argv[]) {
 
         int idx1 = resolve_slot(slot1);
         int idx2 = resolve_slot(slot2);
-        p1.load_character(ren, roster[idx1], idx1, audio_ok, p1_col);
-        p2.load_character(ren, roster[idx2], idx2, audio_ok, p2_col);
+        int gslot1 = (slot1 == 22) ? 0 : slot1;
+        int gslot2 = (slot2 == 22) ? 0 : slot2;
+        for (int gs = 0; gs < 24; ++gs) {
+            if (to_lower_str(kGridRoster[gs]) == to_lower_str(roster[idx1].name)) gslot1 = gs;
+            if (to_lower_str(kGridRoster[gs]) == to_lower_str(roster[idx2].name)) gslot2 = gs;
+        }
+        p1.load_character(ren, roster[idx1], idx1, gslot1, audio_ok, p1_col);
+        p2.load_character(ren, roster[idx2], idx2, gslot2, audio_ok, p2_col);
         p2.mirror_tint = (idx1 == idx2 && p1_col.slot == p2_col.slot && !p1_col.edit_mode && !p2_col.edit_mode);
-        p1.reset_round(210.0f, true);
-        p2.reset_round(430.0f, false);
+        p1_wins = 0; p2_wins = 0; round_num = 1; super_freeze = 0;
+        p1.reset_round(210.0f, true, true);
+        p2.reset_round(430.0f, false, true);
 
         if (mode == GameMode::VsHuman) p2_ai = (pads[1] == nullptr);
         else if (mode == GameMode::Practice) p2_ai = false;
@@ -1100,7 +1650,8 @@ int main(int argc, char* argv[]) {
 
         ko_timer = 0;
         hitstop = 0;
-        announcer.start_round_intro();
+        fx.clear_sparks();
+        fx.start_round_intro(round_num);
         state = AppState::Battle;
     };
 
@@ -1520,6 +2071,14 @@ int main(int argc, char* argv[]) {
         }
 
         // ---------------- STATE: BATTLE ----------------
+        fps_frames++;
+        Uint32 now_tick = SDL_GetTicks();
+        if (now_tick - fps_last_tick >= 500) {
+            cur_fps = static_cast<int>((fps_frames * 1000u) / std::max<Uint32>(1u, now_tick - fps_last_tick));
+            fps_frames = 0;
+            fps_last_tick = now_tick;
+        }
+
         if (btn_plus) {
             sounds.play(sounds.se_cancel);
             cs_step = CharSelStep::PickP1Char;
@@ -1534,16 +2093,22 @@ int main(int argc, char* argv[]) {
         if (!roster.empty()) {
             if (cur_zl && !prev_zl) {
                 int next1 = (p1.char_index + 1) % static_cast<int>(roster.size());
+                int gs1 = 0;
+                for (int gs = 0; gs < 24; ++gs)
+                    if (to_lower_str(kGridRoster[gs]) == to_lower_str(roster[next1].name)) gs1 = gs;
                 ColorChoice def_c;
-                p1.load_character(ren, roster[next1], next1, audio_ok, def_c);
-                p1.reset_round(210.0f, true);
+                p1.load_character(ren, roster[next1], next1, gs1, audio_ok, def_c);
+                p1.reset_round(210.0f, true, false);
                 p2.mirror_tint = (p1.char_index == p2.char_index);
             }
             if (cur_zr && !prev_zr) {
                 int next2 = (p2.char_index + 1) % static_cast<int>(roster.size());
+                int gs2 = 0;
+                for (int gs = 0; gs < 24; ++gs)
+                    if (to_lower_str(kGridRoster[gs]) == to_lower_str(roster[next2].name)) gs2 = gs;
                 ColorChoice def_c;
-                p2.load_character(ren, roster[next2], next2, audio_ok, def_c);
-                p2.reset_round(430.0f, false);
+                p2.load_character(ren, roster[next2], next2, gs2, audio_ok, def_c);
+                p2.reset_round(430.0f, false, false);
                 p2.mirror_tint = (p1.char_index == p2.char_index);
             }
         }
@@ -1559,34 +2124,55 @@ int main(int argc, char* argv[]) {
         InputState in2 = p2_ai ? compute_ai_input(p2, p1) : poll_pad_input(pads[1], prev_p2_btns);
 
         bool infinite_hp = (mode == GameMode::Practice);
+        if (infinite_hp) {
+            if (p1.power < 1000) p1.power = 1000;
+            if (p2.power < 1000) p2.power = 1000;
+        }
+
         bool round_over = (!infinite_hp) && (p1.hp <= 0 || p2.hp <= 0);
         if (round_over) {
-            if (ko_timer == 0) announcer.start_ko();
+            if (ko_timer == 0) {
+                bool dbl = (p1.hp <= 0 && p2.hp <= 0);
+                if (p1.hp <= 0 && p2.hp > 0) p2_wins++;
+                else if (p2.hp <= 0 && p1.hp > 0) p1_wins++;
+                fx.start_ko(dbl);
+            }
             ko_timer++;
-            if (ko_timer > 120) {
+            if (ko_timer > 130) {
                 ko_timer = 0;
-                p1.reset_round(210.0f, true);
-                p2.reset_round(430.0f, false);
-                announcer.start_round_intro();
+                bool match_over = (p1_wins >= 2 || p2_wins >= 2);
+                if (match_over) {
+                    p1_wins = 0;
+                    p2_wins = 0;
+                    round_num = 1;
+                } else {
+                    round_num++;
+                }
+                p1.reset_round(210.0f, true, match_over);
+                p2.reset_round(430.0f, false, match_over);
+                fx.clear_sparks();
+                fx.start_round_intro(round_num);
             }
         }
 
-        announcer.update();
-        bool intro_lock = announcer.locks_combat();
+        fx.update();
+        bool intro_lock = fx.locks_combat();
         if (intro_lock) {
             in1 = InputState{};
             in2 = InputState{};
         }
 
-        if (hitstop > 0) {
+        if (super_freeze > 0) {
+            super_freeze--;
+        } else if (hitstop > 0) {
             hitstop--;
         } else {
-            p1.update(in1, p2.x, round_over || intro_lock);
-            p2.update(in2, p1.x, round_over || intro_lock);
+            p1.update(in1, p2.x, round_over || intro_lock, fx, super_freeze);
+            p2.update(in2, p1.x, round_over || intro_lock, fx, super_freeze);
             resolve_pushboxes(p1, p2);
             if (!round_over && !intro_lock) {
-                check_attack_hit(p1, p2, in2, sounds, hitstop, infinite_hp);
-                check_attack_hit(p2, p1, in1, sounds, hitstop, infinite_hp);
+                check_attack_hit(p1, p2, in2, sounds, fx, hitstop, infinite_hp);
+                check_attack_hit(p2, p1, in1, sounds, fx, hitstop, infinite_hp);
             }
         }
 
@@ -1598,10 +2184,17 @@ int main(int argc, char* argv[]) {
             SDL_RenderCopy(ren, bg_tex, nullptr, &bg_dst);
         }
 
+        if (super_freeze > 0) {
+            SDL_SetRenderDrawColor(ren, 10, 15, 45, 130);
+            SDL_Rect full{0, 0, kLogicalW, kLogicalH};
+            SDL_RenderFillRect(ren, &full);
+        }
+
         p1.render(ren, show_boxes);
         p2.render(ren, show_boxes);
-        draw_hud(ren, tex_obj, p1, p2, p2_ai, ko_timer);
-        announcer.render(ren);
+        fx.render_sparks(ren);
+        draw_hud(ren, tex_obj, tex_csel_ob, p1, p2, p1_wins, p2_wins, cur_fps);
+        fx.render_announcer(ren);
         SDL_RenderPresent(ren);
     }
 
@@ -1614,7 +2207,7 @@ int main(int argc, char* argv[]) {
     if (tex_stage_all) SDL_DestroyTexture(tex_stage_all);
     if (tex_stage_preview) SDL_DestroyTexture(tex_stage_preview);
     if (tex_obj) SDL_DestroyTexture(tex_obj);
-    announcer.destroy();
+    fx.destroy();
     sounds.destroy();
     p1.destroy();
     p2.destroy();
