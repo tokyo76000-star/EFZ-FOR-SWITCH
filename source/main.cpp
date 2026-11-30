@@ -6,6 +6,7 @@
 #include "efz_extmoves.hpp"
 #include "efz_subchildren.hpp"
 #include "efz_save.hpp"
+#include "efz_missing_skills.hpp"
 
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_mixer.h>
@@ -1583,7 +1584,6 @@ struct Fighter {
             super_freeze = blue_ic ? 16 : 12;
             if (blue_ic) wakeup_invuln = std::max(wakeup_invuln, 8);
             fx.spawn_spark(blue_ic ? 52 : 72, x, y - 80.0f, facing_right);
-            fx.spawn_spark(8, x, static_cast<float>(kGroundY) - 6.0f, facing_right);
             spawn_char_aura(3, x, y - 75.0f);
             sounds.play(sounds.se_special ? sounds.se_special : sounds.se_confirm);
             set_pattern_by_id((grounded && find_pattern_index(171) >= 0) ? 171 : (grounded ? 0 : 9), false);
@@ -1636,7 +1636,15 @@ struct Fighter {
             try_launch_attack(true);
         } else if (!round_over && dash_frames > 0) {
             dash_frames--;
-            float dspd = (dash_dir > 0) ? profile->dash_speed : (profile->dash_speed * 0.84f);
+            std::string dlname = to_lower_str(char_name);
+            bool is_wing_flyer = (dlname == "misuzu" || dlname == "ayu");
+            // Misuzu winged flight: transition takeoff prep (163/164) into mid-air winged flight (165/166)
+            if (dlname == "misuzu" && !grounded && dash_frames == 12) {
+                int32_t fly_pat = (dash_dir > 0) ? 165 : 166;
+                if (find_pattern_index(fly_pat) >= 0) set_pattern_by_id(fly_pat, false);
+            }
+            bool is_step_fwd = (dlname == "mai" || dlname == "akiko" || dlname == "nayuki" || dlname == "mio" || dlname == "nagamori");
+            float dspd = (dash_dir > 0) ? profile->dash_speed : (profile->dash_speed * 0.88f);
             vx = static_cast<float>(dash_dir) * (facing_right ? 1.0f : -1.0f) * dspd;
             if (any_atk && dash_dir > 0) {
                 try_launch_attack(false);
@@ -1646,10 +1654,18 @@ struct Fighter {
                 vy = -11.2f;
                 vx = facing_right ? 5.2f : -5.2f;
                 grounded = false;
-                set_pattern_by_id(9, false);
+                set_pattern_by_id(5, false);
             } else if (dash_frames == 0) {
-                vx *= 0.4f;
-                if (grounded) set_pattern_by_id(0, false);
+                // Only the 16 L41 continuous ground-runner characters keep running while Forward is held
+                if (grounded && dash_dir > 0 && cur_fwd && !is_wing_flyer && dlname != "kanna" && !is_step_fwd) {
+                    dash_frames = 4;
+                } else {
+                    vx *= 0.45f;
+                    if (grounded) {
+                        fx.spawn_spark(32, x, static_cast<float>(kGroundY), facing_right);
+                        set_pattern_by_id(0, false);
+                    }
+                }
             }
         } else if (!round_over && !action_locked) {
             if (grounded) {
@@ -1666,17 +1682,53 @@ struct Fighter {
             } else if (grounded) {
                 bool want_fwd_dash  = dbl_fwd || (in.btn_dash && !cur_back);
                 bool want_back_dash = dbl_back || (in.btn_dash && cur_back);
+                std::string dlname = to_lower_str(char_name);
+                bool is_wing_flyer = (dlname == "misuzu" || dlname == "ayu");
                 if (want_fwd_dash) {
-                    dash_frames = 14;
                     dash_dir = 1;
-                    set_pattern_by_id(profile->p_dashf, false); // EFZ.exe @ 0x40f532: 157 = Ground Fwd Dash
-                    fx.spawn_spark(8, x, static_cast<float>(kGroundY) - 6.0f, facing_right);
+                    if (is_wing_flyer) {
+                        // Misuzu (163->165) & Ayu (163) airborne winged forward flight dash
+                        dash_frames = 18;
+                        grounded = false;
+                        vy = -4.6f;
+                        set_pattern_by_id(profile->p_dashf, false);
+                    } else if (dlname == "kanna") {
+                        // Boss Kanna floating winged forward glide dash
+                        dash_frames = 18;
+                        grounded = false;
+                        vy = -2.4f;
+                        set_pattern_by_id(profile->p_dashf, false);
+                    } else if (dlname == "akiko" || dlname == "nayuki") {
+                        // Akiko warp-blur (16f) / Nayuki frog-ride (15f) burst dash
+                        dash_frames = 16;
+                        set_pattern_by_id(profile->p_dashf, false);
+                    } else {
+                        // Ground step-dash (Mai/Mio/Nagamori) & 16 L41 continuous ground runners
+                        dash_frames = 14;
+                        set_pattern_by_id(profile->p_dashf, false);
+                    }
+                    fx.spawn_spark(31, x, static_cast<float>(kGroundY), facing_right);
                     sounds.play(sounds.se_dash);
                 } else if (want_back_dash) {
-                    dash_frames = 12;
                     dash_dir = -1;
-                    set_pattern_by_id(profile->p_dashb, false); // EFZ.exe @ 0x40f56c: 158 = Ground Back Dash
-                    fx.spawn_spark(8, x, static_cast<float>(kGroundY) - 6.0f, !facing_right);
+                    if (is_wing_flyer) {
+                        // Misuzu (164->166) & Ayu (164) airborne winged backward flight dash
+                        dash_frames = 16;
+                        grounded = false;
+                        vy = -4.4f;
+                    } else if (dlname == "kanna") {
+                        // Boss Kanna floating winged backward glide dash
+                        dash_frames = 16;
+                        grounded = false;
+                        vy = -2.4f;
+                    } else {
+                        // All other 21 chars: keep grounded=true so built-in origin_y backflips/warps
+                        // (Akane/Akiko/EXnanase/Mai/Mizuka/MizukaB/Nagamori/Nanase/Nayuki) and ground backsteps
+                        // play at their exact original .pat height without double-jumping into the sky!
+                        dash_frames = 14;
+                    }
+                    set_pattern_by_id(profile->p_dashb, false);
+                    fx.spawn_spark(32, x, static_cast<float>(kGroundY), !facing_right);
                     sounds.play(sounds.se_dash);
                 } else if (in.up) {
                     vy = profile->jump_vy;
@@ -1709,7 +1761,7 @@ struct Fighter {
                     vy = -1.2f;
                     // EFZ.exe @ 0x4249c6/0x424b4d: 165 = Air Fwd Dash, 166 = Air Back Dash
                     set_pattern_by_id(dash_dir > 0 ? 165 : 166, false);
-                    fx.spawn_spark(8, x, y - 40.0f, facing_right);
+                    fx.spawn_spark(2, x, y - 55.0f, dash_dir > 0 ? facing_right : !facing_right);
                     sounds.play(sounds.se_dash);
                 } else if (!double_jump_used && up_edge_now && vy > -5.0f) {
                     double_jump_used = true;
@@ -1753,7 +1805,8 @@ struct Fighter {
                     // Authentic EFZ KO ground impact: slam/bounce (pat 97) -> lie flat (pat 99)!
                     knocked_down = false;
                     vx *= 0.45f;
-                    fx.spawn_spark(3, x, static_cast<float>(kGroundY) - 6.0f, facing_right);
+                    fx.spawn_spark(31, x, static_cast<float>(kGroundY), facing_right);
+                    fx.spawn_spark(32, x, static_cast<float>(kGroundY), !facing_right);
                     if (find_pattern_index(97) >= 0) set_pattern_by_id(97, true);
                     else if (find_pattern_index(99) >= 0) set_pattern_by_id(99, true);
                 } else if (knocked_down && hp > 0) {
@@ -1761,12 +1814,13 @@ struct Fighter {
                     vx *= 0.35f;
                     stun_frames = 22;
                     wakeup_invuln = 18;
-                    fx.spawn_spark(3, x, static_cast<float>(kGroundY) - 6.0f, facing_right);
+                    fx.spawn_spark(31, x, static_cast<float>(kGroundY), facing_right);
+                    fx.spawn_spark(32, x, static_cast<float>(kGroundY), !facing_right);
                     if (find_pattern_index(97) >= 0) set_pattern_by_id(97, true);
                     else set_pattern_by_id(profile->p_wakeup, true);
                 } else if (stun_frames == 0) {
                     if (land_vy > 3.5f) {
-                        fx.spawn_spark(32, x, static_cast<float>(kGroundY) - 4.0f, facing_right);
+                        fx.spawn_spark(32, x, static_cast<float>(kGroundY), facing_right);
                     }
                     action_locked = false;
                     move_tier = 0;
@@ -1848,9 +1902,25 @@ struct Fighter {
             if (!dead && e.pat_idx >= 0 && static_cast<size_t>(e.pat_idx) < pat.patterns.size()) {
                 const auto& eanim = pat.patterns[static_cast<size_t>(e.pat_idx)];
                 if (!eanim.frames.empty()) {
-                    int32_t edur = std::max<int32_t>(1, eanim.frames[static_cast<size_t>(e.frame_idx)].duration);
+                    const auto& cur_ef = eanim.frames[static_cast<size_t>(e.frame_idx)];
+                    int32_t edur = std::max<int32_t>(1, cur_ef.duration);
                     e.frame_timer++;
-                    if (e.frame_timer >= edur) {
+                    // Authentic EFZ trigger-hold skip (110/852 sub-entities like Misuzu crow/feathers 403..408 have dur=480 wait frames):
+                    // trigger attack frames when reaching opponent, touching ground, or after 18f travel!
+                    bool hold_trigger = (edur >= 60 && cur_ef.hitboxes.empty() &&
+                                         e.frame_idx + 1 < static_cast<int32_t>(eanim.frames.size())) &&
+                                        ((e.gnd_check && e.y >= static_cast<float>(kGroundY) - 2.0f) ||
+                                         std::abs(opponent_x - e.x) < 115.0f ||
+                                         e.frame_timer >= 18);
+                    if (hold_trigger) {
+                        int rem_dur = 0;
+                        for (size_t rk = static_cast<size_t>(e.frame_idx + 1); rk < eanim.frames.size(); ++rk) {
+                            rem_dur += std::min<int32_t>(30, std::max<int32_t>(1, eanim.frames[rk].duration));
+                        }
+                        e.life = std::max(e.life, rem_dur + 8);
+                        e.vx *= 0.25f;
+                    }
+                    if (e.frame_timer >= edur || hold_trigger) {
                         e.frame_timer = 0;
                         e.frame_idx++;
                         if (e.frame_idx >= static_cast<int32_t>(eanim.frames.size())) {
@@ -2005,10 +2075,16 @@ struct Fighter {
                                     if (is_aa && !sub_entities.empty()) sub_entities.back().gravity = 0.24f;
                                     crow_diving = true;
                                 } else {
-                                    bool is_ground_pillar = ground_anchored && (max_h > (max_w * 13) / 10 || max_h >= 140 || sp_anim.frames.size() >= 30);
-                                    bool is_proj = has_hb && !is_ground_pillar && (sp_anim.frames.size() <= 24);
+                                    bool has_hold_wait = false;
+                                    for (size_t hi = 0; hi + 1 < sp_anim.frames.size(); ++hi) {
+                                        if (sp_anim.frames[hi].duration >= 60 && sp_anim.frames[hi].hitboxes.empty()) {
+                                            has_hold_wait = true; break;
+                                        }
+                                    }
+                                    bool is_ground_pillar = !has_hold_wait && ground_anchored && (max_h > (max_w * 13) / 10 || max_h >= 140 || sp_anim.frames.size() >= 30);
+                                    bool is_proj = (has_hb || has_hold_wait) && !is_ground_pillar && (sp_anim.frames.size() <= 28);
                                     float svx = (sp_phys && sp_phys->vx != 0.0f) ? (dir * std::abs(sp_phys->vx) * 0.85f)
-                                                                                 : (is_proj ? (dir * (cur_pid >= 300 ? 6.4f : 5.2f)) : 0.0f);
+                                                                                 : (is_proj ? (dir * (cur_pid >= 300 ? 6.4f : 5.4f)) : 0.0f);
                                     float svy = (sp_phys && sp_phys->vy != 0.0f) ? (-sp_phys->vy * 0.75f) : 0.0f;
                                     int hb_cnt = 0;
                                     for (const auto& sf2 : sp_anim.frames) { if (!sf2.hitboxes.empty()) hb_cnt++; }
@@ -2029,6 +2105,52 @@ struct Fighter {
                                     }
                                 }
                                 spawned_sub_this_frame++;
+                                pending_proj_spawn = false;
+                            }
+                        }
+                    }
+                }
+                // Complete fallback coverage for all 146 specials/supers lacking an explicit EFZ.exe table row
+                if (spawned_sub_this_frame == 0 && cur_pid >= 250) {
+                    std::string lname = to_lower_str(char_name);
+                    if (const auto* fb = efz::find_fallback_skill_rule(lname, cur_pid)) {
+                        if (fb->trigger_frame == frame_idx) {
+                            int32_t sp_idx = find_pattern_index(fb->sub_pat_id);
+                            if (sp_idx >= 0 && static_cast<size_t>(sp_idx) < pat.patterns.size()) {
+                                const auto& sp_anim = pat.patterns[static_cast<size_t>(sp_idx)];
+                                bool has_hb = false, ground_anchored = false, has_hold_wait = false;
+                                int max_d = 40, max_w = 0, max_h = 0, total_dur = 0, hb_cnt = 0;
+                                for (size_t hi = 0; hi < sp_anim.frames.size(); ++hi) {
+                                    const auto& sf = sp_anim.frames[hi];
+                                    if (!sf.hitboxes.empty() && sf.damage > 0) { has_hb = true; hb_cnt++; max_d = std::max(max_d, sf.damage); }
+                                    max_w = std::max(max_w, sf.width);
+                                    max_h = std::max(max_h, sf.height);
+                                    total_dur += std::min<int32_t>(30, std::max<int32_t>(1, sf.duration));
+                                    if (sf.height >= 55 && sf.origin_y >= (sf.height * 75) / 100) ground_anchored = true;
+                                    if (hi + 1 < sp_anim.frames.size() && sf.duration >= 60 && sf.hitboxes.empty()) has_hold_wait = true;
+                                }
+                                float dir = facing_right ? 1.0f : -1.0f;
+                                float sx = x + dir * static_cast<float>(fb->dx * kScale);
+                                float sy = ground_anchored ? static_cast<float>(kGroundY) : (y - static_cast<float>(fb->dy * kScale));
+                                const efz::ExeSubPhysics* sp_phys = efz::find_exe_sub_physics(lname, fb->sub_pat_id);
+                                bool is_ground_pillar = !has_hold_wait && ground_anchored && (max_h > (max_w * 13) / 10 || max_h >= 140 || sp_anim.frames.size() >= 30);
+                                bool is_proj = (has_hb || has_hold_wait) && !is_ground_pillar && (sp_anim.frames.size() <= 28);
+                                float svx = (sp_phys && sp_phys->vx != 0.0f) ? (dir * std::abs(sp_phys->vx) * 0.85f)
+                                                                             : (is_proj ? (dir * (cur_pid >= 300 ? 6.4f : 5.4f)) : 0.0f);
+                                float svy = (sp_phys && sp_phys->vy != 0.0f) ? (-sp_phys->vy * 0.75f) : 0.0f;
+                                int hits = has_hb ? std::max(1, std::min(12, cur_pid >= 300 ? std::max(4, hb_cnt) : std::max(1, hb_cnt))) : 1;
+                                int life = std::max(45, std::min(140, total_dur + 12));
+                                spawn_sub_entity(sp_idx, sx, sy, svx, svy, hits, life, max_d, false, is_proj && sp_anim.frames.size() <= 10);
+                                if (sp_phys && !sub_entities.empty()) {
+                                    auto& se_ref = sub_entities.back();
+                                    se_ref.ax = dir * sp_phys->ax * 0.5f;
+                                    se_ref.gravity = (sp_phys->ay > 0.01f) ? (sp_phys->ay * 0.65f) : 0.0f;
+                                    se_ref.tracks_opp = (sp_phys->flags & 1) != 0;
+                                    se_ref.gnd_check  = (sp_phys->flags & 2) != 0;
+                                    se_ref.blend_mode = static_cast<uint8_t>((sp_phys->flags >> 2) & 3);
+                                    se_ref.z_behind   = (sp_phys->flags & 16) != 0;
+                                    se_ref.next_sub_pat = sp_phys->next_sub_pat;
+                                }
                                 pending_proj_spawn = false;
                             }
                         }
@@ -4673,6 +4795,9 @@ int main(int argc, char* argv[]) {
         render_frame_parity++;
         if (cfg_fps_idx != 0 || (render_frame_parity & 1) == 0) {
             SDL_RenderPresent(ren);
+        } else {
+            // 30FPS draw cycle: preserve exact 60Hz (16.67ms) logic pacing without skipping VSync time!
+            SDL_Delay(16);
         }
     }
 
