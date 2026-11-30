@@ -118,16 +118,25 @@ std::vector<CharacterEntry> scan_characters(const std::string& data_root) {
         DIR* sub = opendir(sub_path.c_str());
         if (!sub) continue;
 
-        std::string dat_file, pat_file;
+        std::string dat_file, pat_file, pat_exact, pat_v2;
+        const std::string want_dat = low + ".dat";
+        const std::string want_pat = low + ".pat";
+        const std::string want_pat2 = low + "2.pat";
         while (struct dirent* f = readdir(sub)) {
             std::string fname = f->d_name;
-            if (ends_with_ci(fname, ".dat") && dat_file.empty()) {
-                dat_file = sub_path + "/" + fname;
-            } else if (ends_with_ci(fname, ".pat") && pat_file.empty()) {
-                pat_file = sub_path + "/" + fname;
+            std::string fl = to_lower_ascii(fname);
+            if (ends_with_ci(fname, ".dat")) {
+                if (fl == want_dat || dat_file.empty()) dat_file = sub_path + "/" + fname;
+            } else if (ends_with_ci(fname, ".pat")) {
+                if (fl == want_pat2) pat_v2 = sub_path + "/" + fname;
+                else if (fl == want_pat) pat_exact = sub_path + "/" + fname;
+                else if (pat_file.empty()) pat_file = sub_path + "/" + fname;
             }
         }
         closedir(sub);
+        // Authentic EFZ 4.02 (EFZ.exe): prefer <char>2.pat (nanase2.pat, ikumi2.pat) over legacy <char>.pat
+        if (!pat_v2.empty()) pat_file = pat_v2;
+        else if (!pat_exact.empty()) pat_file = pat_exact;
 
         if (!dat_file.empty() && !pat_file.empty()) {
             list.push_back(CharacterEntry{dname, sub_path, dat_file, pat_file});
