@@ -3,6 +3,9 @@
 #include "efz_exemoves.hpp"
 #include "efz_exedata.hpp"
 #include "efz_exephysics.hpp"
+#include "efz_extmoves.hpp"
+#include "efz_subchildren.hpp"
+#include "efz_save.hpp"
 
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_mixer.h>
@@ -16,6 +19,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <fstream>
 #include <cstdlib>
 #include <ctime>
 #include <string>
@@ -25,7 +29,7 @@ namespace {
 
 constexpr int kLogicalW = 640;
 constexpr int kLogicalH = 480;
-constexpr int kGroundY = 408;
+constexpr int kGroundY = 420;
 constexpr float kStageWorldW = 1280.0f;
 constexpr float kStageMargin = 72.0f;
 constexpr int kScale = 2;
@@ -34,6 +38,8 @@ constexpr int kMaxHP = 1000;
 enum class AppState {
     Title,
     Config,
+    Gallery,
+    Records,
     Replay,
     CharSelect,
     StageSelect,
@@ -41,6 +47,8 @@ enum class AppState {
     Result,
     StaffRoll
 };
+
+
 
 enum class GameMode {
     Arcade,
@@ -376,9 +384,13 @@ struct EffectSystem {
         sparks.clear();
     }
 
+    bool simple_fx = false;
+
     void spawn_spark(int32_t pat_id, float wx, float wy, bool facing_right) {
         if (textures.empty() || !pat.find_by_id(pat_id)) return;
-        if (sparks.size() >= 24) sparks.erase(sparks.begin());
+        if (simple_fx && (pat_id == 8 || pat_id == 31 || pat_id == 32 || pat_id == 15)) return;
+        size_t max_sp = simple_fx ? 8u : 24u;
+        if (sparks.size() >= max_sp) sparks.erase(sparks.begin());
         ActiveSpark s;
         s.pat_id = pat_id;
         s.frame_idx = 0;
@@ -699,6 +711,8 @@ struct Fighter {
 
     const efz::CharMoveProfile* profile = &efz::kCharProfiles[0];
     const efz::ExeCharRuleTable* exe_rules = nullptr;
+    const efz::CharExtMoves* ext_moves = nullptr;
+    const efz::CharSubChildTable* sub_children = nullptr;
     int32_t last_rule_pat_id = -1;
     int32_t last_rule_frame  = -1;
     int32_t last_eff_pat_id = -1;
@@ -712,7 +726,7 @@ struct Fighter {
     int max_stun_frames = 1;
     int guard_gauge = 1000; // 0..1000 (Guard Crush at 0!)
     int attack_height = 0;  // 0=Mid, 1=Low (must crouch-block), 2=Overhead (must stand-block)
-    bool air_dash_used = false;
+    int air_dash_count = 0;
     bool double_jump_used = false;
     bool prev_up = false;
     bool knocked_down = false;
@@ -726,6 +740,13 @@ struct Fighter {
     bool move_has_hit = false;
     int last_hit_frame = -1;
     int multi_hit_cd = 0;
+    int ext_sup_cycle = 0;
+    int ext_sp_cycle = 0;
+    int ext_norm_cycle = 0;
+    int juggle_hits = 0;
+    int install_timer = 0;
+    int recoil_window = 0;
+    int wall_bounced = 0;
     int move_tier = 0; // 0=none, 1=light, 2=med, 3=heavy, 4=special, 5=super
     int dash_frames = 0;
     int dash_dir = 0; // +1 forward, -1 back
@@ -806,6 +827,8 @@ struct Fighter {
     void discover_special_patterns() {
         profile = &efz::find_char_profile(to_lower_str(char_name));
         exe_rules = efz::find_exe_rule_table(to_lower_str(char_name));
+        ext_moves = efz::find_char_ext_moves(to_lower_str(char_name));
+        sub_children = efz::find_sub_child_table(to_lower_str(char_name));
         max_hp = profile->max_hp;
         sp_qcf_id = profile->qcf_m;
         sp_qcb_id = profile->qcb_m;
@@ -828,6 +851,15 @@ struct Fighter {
         e.y = sy;
         e.vx = svx;
         e.vy = svy;
+        if (to_lower_str(char_name) == "akiko" && (svx != 0.0f || svy != 0.0f)) {
+            static uint32_t akiko_rng = 0x5A17C3D1u;
+            akiko_rng = akiko_rng * 1664525u + 1013904223u;
+            float rx = 0.82f + static_cast<float>(akiko_rng & 0xFFu) * (0.36f / 255.0f);
+            akiko_rng = akiko_rng * 1664525u + 1013904223u;
+            float ry = 0.82f + static_cast<float>(akiko_rng & 0xFFu) * (0.36f / 255.0f);
+            e.vx *= rx;
+            e.vy *= ry;
+        }
         e.facing_right = facing_right;
         e.hits_left = hits;
         e.life = life_frames;
@@ -835,6 +867,64 @@ struct Fighter {
         e.visual_only = vis_only;
         e.loop_anim = loop;
         sub_entities.push_back(e);
+    }
+
+    void spawn_sub_children(int32_t parent_pid, int8_t trig_mode, float sx, float sy, bool face_r, int depth) {
+        if (!sub_children || depth >= 3 || sub_entities.size() >= 22) return;
+        std::string lname = to_lower_str(char_name);
+        float dir = face_r ? 1.0f : -1.0f;
+        for (int i = 0; i < sub_children->count; ++i) {
+            const auto& r = sub_children->rules[i];
+            if (r.parent_sub_pat != parent_pid || r.trigger_mode != trig_mode) continue;
+            int32_t cidx = find_pattern_index(r.child_sub_pat);
+            if (cidx < 0 || static_cast<size_t>(cidx) >= pat.patterns.size()) continue;
+            const auto& canim = pat.patterns[static_cast<size_t>(cidx)];
+            if (canim.frames.empty()) continue;
+            int chb = 0, cdmg = 0, cdur = 0;
+            for (const auto& cf : canim.frames) {
+                if (!cf.hitboxes.empty()) chb++;
+                if (cf.damage > cdmg) cdmg = cf.damage;
+                cdur += std::max<int32_t>(1, cf.duration);
+            }
+            const auto* cp = efz::find_exe_sub_physics(lname, r.child_sub_pat);
+            float cvx = (cp && cp->vx != 0.0f) ? (dir * std::abs(cp->vx) * 0.85f) : (dir * static_cast<float>(r.dx_off) * 0.15f);
+            float cvy = (cp && cp->vy != 0.0f) ? (-cp->vy * 0.75f) : (static_cast<float>(r.dy_off) * 0.12f);
+            bool vis = (chb == 0 && cdmg == 0);
+            int chits = vis ? 0 : std::max(1, std::min(10, chb));
+            int clife = std::max(20, std::min(120, cdur + 4));
+            spawn_sub_entity(cidx, sx + dir * static_cast<float>(r.dx_off), sy + static_cast<float>(r.dy_off),
+                             cvx, cvy, chits, clife, cdmg > 0 ? cdmg : 220, vis, false);
+            if (!sub_entities.empty()) {
+                auto& ce = sub_entities.back();
+                ce.sub_chain_depth = depth + 1;
+                if (cp) {
+                    ce.ax = dir * cp->ax * 0.5f;
+                    ce.gravity = (cp->ay > 0.01f) ? (cp->ay * 0.65f) : 0.0f;
+                    ce.tracks_opp = (cp->flags & 1) != 0;
+                    ce.gnd_check  = (cp->flags & 2) != 0;
+                    ce.blend_mode = static_cast<uint8_t>((cp->flags >> 2) & 3);
+                    ce.z_behind   = (cp->flags & 16) != 0;
+                    ce.next_sub_pat = cp->next_sub_pat;
+                }
+            }
+            if (sub_entities.size() >= 22) break;
+        }
+    }
+
+    void spawn_char_aura(int slot, float sx, float sy) {
+        if (!sub_children || sub_entities.size() >= 22) return;
+        int32_t ap = sub_children->aura_pats[slot % 5];
+        if (ap < 400) {
+            for (int k = 0; k < 5; ++k) if (sub_children->aura_pats[k] >= 400) { ap = sub_children->aura_pats[k]; break; }
+        }
+        if (ap < 400) return;
+        int32_t aidx = find_pattern_index(ap);
+        if (aidx < 0) return;
+        spawn_sub_entity(aidx, sx, sy, 0.0f, 0.0f, 0, 26, 0, true, false);
+        if (!sub_entities.empty()) {
+            sub_entities.back().blend_mode = 1;
+            sub_entities.back().sub_chain_depth = 3;
+        }
     }
 
     bool load_character(SDL_Renderer* ren, const efz::CharacterEntry& entry, int idx, int slot_in_grid,
@@ -849,8 +939,9 @@ struct Fighter {
 
         const std::vector<efz::ColorRGBA>* cpal = (col.edit_mode && !col.custom_pal.empty())
             ? &col.custom_pal : nullptr;
+        int eff_slot = col.edit_mode ? col.edit_idx : col.slot;
 
-        if (!efz::load_sprite_dat(entry.dat_path, pack, col.slot, cpal, 0x80, effect_pal)) return false;
+        if (!efz::load_sprite_dat(entry.dat_path, pack, eff_slot, cpal, 0x80, effect_pal)) return false;
         if (!efz::load_pat(entry.pat_path, pat)) return false;
 
         textures.reserve(pack.sprites.size());
@@ -908,11 +999,15 @@ struct Fighter {
         if (reset_power) { rf_gauge = 0; rf_cycle = 0; }
         max_stun_frames = 1;
         attack_height = 0;
-        air_dash_used = false;
+        air_dash_count = 0;
         double_jump_used = false;
         prev_up = false;
         knocked_down = false;
         wakeup_invuln = 0;
+        juggle_hits = 0;
+        install_timer = 0;
+        recoil_window = 0;
+        wall_bounced = 0;
         if (reset_power) power = 0;
         action_locked = false;
         move_has_hit = false;
@@ -1076,7 +1171,8 @@ struct Fighter {
     }
 
     int take_hit(int dmg, bool guarded, int atk_tier, int attacker_combo, bool is_counter,
-                 bool causes_kd, float attacker_x, const SoundBank& sounds, EffectSystem& fx, bool infinite_hp) {
+                 bool causes_kd, float attacker_x, const SoundBank& sounds, EffectSystem& fx, bool infinite_hp,
+                 int32_t custom_hit_pat = -1) {
         // Authentic EFZ Combo Damage Proration (scales down per hit in combo, min 35%)
         float proration = std::max(0.35f, 1.0f - static_cast<float>(std::max(0, attacker_combo - 1)) * 0.11f);
         float counter_mul = is_counter ? 1.25f : 1.0f;
@@ -1106,6 +1202,7 @@ struct Fighter {
             grounded = false;
             int32_t ko_pat = (find_pattern_index(60) >= 0) ? 60 : 50;
             set_pattern_by_id(ko_pat, true);
+            fx.spawn_spark(33, x, y - 75.0f, facing_right);
             sounds.play(sounds.se_ko);
             return final_dmg;
         }
@@ -1119,16 +1216,19 @@ struct Fighter {
                 flash_guard = false;
                 fx.spawn_spark(9, x, y - 90.0f, facing_right); // Guard Crush ring!
                 sounds.play(sounds.se_burst ? sounds.se_burst : sounds.se_hit_heavy);
-                set_pattern_by_id(profile ? profile->p_hit_hi : 50, true);
+                int32_t gc_pat = (find_pattern_index(59) >= 0) ? 59 : (profile ? profile->p_hit_hi : 50);
+                set_pattern_by_id(gc_pat, true);
                 return final_dmg;
             }
             stun_frames = (atk_tier >= 3) ? 14 : 10;
             int32_t cur_id = (pat_idx >= 0 && static_cast<size_t>(pat_idx) < pat.patterns.size())
                                  ? pat.patterns[static_cast<size_t>(pat_idx)].id : 0;
-            bool is_crouching_now = (cur_id == 3 || cur_id == 8 || cur_id == 151);
-            int32_t gpat = !grounded ? (profile ? profile->p_guard_air : 152)
-                                     : (is_crouching_now ? (profile ? profile->p_guard_lo : 151)
-                                                         : (profile ? profile->p_guard_hi : 150));
+            bool is_crouching_now = (cur_id == 3 || cur_id == 8 || (cur_id >= 153 && cur_id <= 155));
+            int32_t g_off = (atk_tier >= 4) ? 2 : ((atk_tier >= 2) ? 1 : 0);
+            int32_t g_base = !grounded ? (profile ? profile->p_guard_air : 156)
+                                       : (is_crouching_now ? (profile ? profile->p_guard_lo : 153)
+                                                           : (profile ? profile->p_guard_hi : 150));
+            int32_t gpat = (find_pattern_index(g_base + g_off) >= 0) ? (g_base + g_off) : g_base;
             set_pattern_by_id(gpat, true);
             sounds.play(sounds.se_guard);
             return final_dmg;
@@ -1140,13 +1240,24 @@ struct Fighter {
         stun_frames = std::max(8, base_stun - decay + (is_counter ? 4 : 0));
         max_stun_frames = std::max(1, stun_frames);
 
+        bool has_custom_hit = (custom_hit_pat >= 50 && custom_hit_pat <= 95 && find_pattern_index(custom_hit_pat) >= 0);
         if (causes_kd || !grounded || atk_tier == 5) {
+            if (!grounded) juggle_hits++;
             knocked_down = causes_kd || (atk_tier == 5);
             vy = knocked_down ? -6.8f : -5.4f;
             grounded = false;
-            set_pattern_by_id(knocked_down && profile ? profile->p_kd : (profile ? profile->p_hit_hi : 50), true);
+            int32_t rpat = has_custom_hit ? custom_hit_pat
+                                          : (knocked_down && profile ? profile->p_kd : (profile ? profile->p_hit_hi : 50));
+            set_pattern_by_id(rpat, true);
         } else {
-            set_pattern_by_id(profile ? profile->p_hit_hi : 50, true);
+            int32_t cur_id2 = (pat_idx >= 0 && static_cast<size_t>(pat_idx) < pat.patterns.size())
+                                  ? pat.patterns[static_cast<size_t>(pat_idx)].id : 0;
+            bool crouch_hit = (cur_id2 == 3 || cur_id2 == 8 || (cur_id2 >= 153 && cur_id2 <= 155));
+            int32_t h_off = (atk_tier >= 4) ? 2 : ((atk_tier >= 2) ? 1 : 0);
+            int32_t h_base = crouch_hit ? 53 : 50;
+            int32_t fallback_hit = (find_pattern_index(h_base + h_off) >= 0) ? (h_base + h_off)
+                                 : (crouch_hit ? (profile ? profile->p_hit_lo : 51) : (profile ? profile->p_hit_hi : 50));
+            set_pattern_by_id(has_custom_hit ? custom_hit_pat : fallback_hit, true);
         }
 
         if (atk_tier >= 3 && sounds.se_hit_heavy) sounds.play(sounds.se_hit_heavy);
@@ -1166,6 +1277,11 @@ struct Fighter {
         if (flash_frames > 0) flash_frames--;
         if (wakeup_invuln > 0) wakeup_invuln--;
         if (multi_hit_cd > 0) multi_hit_cd--;
+        if (recoil_window > 0) recoil_window--;
+        if (install_timer > 0) {
+            install_timer--;
+            if (install_timer % 36 == 0) spawn_char_aura(install_timer / 36, x, y - 72.0f);
+        }
         if (stun_frames == 0 && guard_gauge < 1000) guard_gauge = std::min(1000, guard_gauge + 3);
         for (auto& g : ghosts) { if (g.life > 0) g.life--; }
         if (dash_frames > 0 && (dash_frames % 3 == 0)) {
@@ -1217,14 +1333,22 @@ struct Fighter {
             static constexpr int kDP[3]    = {6, 2, 3};
             static constexpr int kDD[3]    = {2, 5, 2};
             static constexpr int kDQCF[5]  = {2, 3, 6, 2, 6};
+            static constexpr int kDQCB[5]  = {2, 1, 4, 2, 4};
+            static constexpr int kRDP[3]   = {4, 2, 1};
+            static constexpr int kHCF[4]   = {4, 2, 3, 6};
+            static constexpr int kHCB[4]   = {6, 2, 1, 4};
             static constexpr int kQCF_fast[2] = {2, 6};
             static constexpr int kQCB_fast[2] = {2, 4};
             static constexpr int kDP_fast[3]  = {6, 2, 6};
             bool m_qcf  = match_motion(kQCF, 3, 10, 22) || match_motion(kQCF_fast, 2, 5, 10);
             bool m_qcb  = match_motion(kQCB, 3, 10, 22) || match_motion(kQCB_fast, 2, 5, 10);
             bool m_dp   = (np == 3 || np == 6) && (match_motion(kDP, 3, 8, 20) || match_motion(kDP_fast, 3, 8, 20));
+            bool m_rdp  = (np == 1 || np == 4) && match_motion(kRDP, 3, 8, 20);
+            bool m_hcf  = (np == 6) && match_motion(kHCF, 4, 10, 24);
+            bool m_hcb  = (np == 4) && match_motion(kHCB, 4, 10, 24);
             bool m_dd   = (np == 2 || np == 1 || np == 3) && match_motion(kDD, 3, 8, 20);
             bool m_dqcf = match_motion(kDQCF, 5, 10, 28);
+            bool m_dqcb = match_motion(kDQCB, 5, 10, 28);
 
             int wanted_tier = 0;
             int32_t atk_id = 200;
@@ -1240,20 +1364,76 @@ struct Fighter {
             };
             attack_height = 0; // default Mid
 
-            if (grounded && power >= 1000 &&
-                (m_dqcf || (in.btn_sp && (in.btn_c || in.btn_d)) || ((m_qcf || m_qcb) && in.btn_d))) {
+            auto pick_ext3 = [&](const int16_t arr[3], int32_t fb) -> int32_t {
+                int idx = in.btn_a ? 0 : (in.btn_b ? 1 : 2);
+                if (arr[idx] >= 0) return arr[idx];
+                for (int k = 0; k < 3; ++k) if (arr[k] >= 0) return arr[k];
+                return fb;
+            };
+            int sup_lv = (power >= 3000) ? 2 : ((power >= 2000) ? 1 : 0);
+
+            if (!grounded && power >= 1000 && ext_moves && ext_moves->air_sup[sup_lv] >= 0 &&
+                (m_dqcf || m_dqcb || (in.btn_sp && (in.btn_c || in.btn_d)) || ((m_qcf || m_qcb) && in.btn_d))) {
                 wanted_tier = 5;
-                atk_id = (m_qcb || cur_back) ? profile->sup2 : profile->sup1;
+                atk_id = ext_moves->air_sup[sup_lv];
+                voice_slot = 4;
+                launch_vx = 0.0f;
+                spawn_kind = 5;
+            } else if (grounded && power >= 1000 &&
+                (m_dqcf || m_dqcb || (in.btn_sp && (in.btn_c || in.btn_d)) || ((m_qcf || m_qcb) && in.btn_d))) {
+                wanted_tier = 5;
+                if (ext_moves) {
+                    if (in.up && ext_moves->extra_sup[0] >= 0) {
+                        int cnt_es = 0;
+                        for (int k = 0; k < 16; ++k) if (ext_moves->extra_sup[k] >= 0) cnt_es++;
+                        atk_id = ext_moves->extra_sup[(ext_sup_cycle++) % std::max(1, cnt_es)];
+                    } else if ((m_hcb || (cur_back && in.up)) && ext_moves->final_mem >= 0 && sup_lv == 2) {
+                        atk_id = ext_moves->final_mem;
+                    } else if ((m_hcb || (cur_back && in.btn_c)) && ext_moves->sup4_lv[sup_lv] >= 0) {
+                        atk_id = ext_moves->sup4_lv[sup_lv];
+                    } else if ((m_hcf || (cur_fwd && in.btn_c)) && ext_moves->sup3_lv[sup_lv] >= 0) {
+                        atk_id = ext_moves->sup3_lv[sup_lv];
+                    } else if (m_dqcb || m_qcb || cur_back || in.down) {
+                        atk_id = ext_moves->sup2_lv[sup_lv];
+                    } else {
+                        atk_id = ext_moves->sup1_lv[sup_lv];
+                    }
+                } else {
+                    atk_id = (m_dqcb || m_qcb || cur_back) ? profile->sup2 : profile->sup1;
+                }
                 voice_slot = 4;
                 launch_vx = 0.0f;
                 spawn_kind = 5;
             } else if (!grounded && (m_qcf || m_qcb || in.btn_sp)) {
-                // Air Special!
                 wanted_tier = 4;
-                atk_id = profile->air_sp;
+                if (ext_moves && m_qcb && ext_moves->air_qcb[0] >= 0) atk_id = pick_ext3(ext_moves->air_qcb, profile->air_sp);
+                else if (ext_moves && m_qcf && ext_moves->air_qcf[0] >= 0) atk_id = pick_ext3(ext_moves->air_qcf, profile->air_sp);
+                else atk_id = profile->air_sp;
                 voice_slot = 3;
                 attack_height = 2;
                 spawn_kind = 1;
+            } else if (grounded && m_hcf && ext_moves && ext_moves->hcf[0] >= 0) {
+                wanted_tier = 4;
+                atk_id = pick_ext3(ext_moves->hcf, profile->qcf_h);
+                voice_slot = 3;
+                spawn_kind = 1;
+            } else if (grounded && m_hcb && ext_moves && ext_moves->hcb[0] >= 0) {
+                wanted_tier = 4;
+                atk_id = pick_ext3(ext_moves->hcb, profile->qcb_h);
+                voice_slot = 3;
+                spawn_kind = 2;
+            } else if (grounded && m_rdp && ext_moves && ext_moves->rdp[0] >= 0) {
+                wanted_tier = 4;
+                atk_id = pick_ext3(ext_moves->rdp, profile->qcb_h);
+                voice_slot = 3;
+                spawn_kind = 2;
+            } else if (grounded && in.btn_sp && in.up && cur_back && ext_moves && ext_moves->extra_sp[0] >= 0) {
+                wanted_tier = 4;
+                int cnt_esp = 0;
+                for (int k = 0; k < 12; ++k) if (ext_moves->extra_sp[k] >= 0) cnt_esp++;
+                atk_id = ext_moves->extra_sp[(ext_sp_cycle++) % std::max(1, cnt_esp)];
+                voice_slot = 3;
+                spawn_kind = 2;
             } else if (grounded && (m_dp || (in.btn_sp && in.up))) {
                 wanted_tier = 4;
                 atk_id = pick_lmh(profile->dp_l, profile->dp_m, profile->dp_h);
@@ -1262,7 +1442,12 @@ struct Fighter {
                 spawn_kind = 3;
             } else if (grounded && (m_dd || (in.btn_sp && in.down))) {
                 wanted_tier = 4;
-                atk_id = profile->dd_l;
+                if (ext_moves && !in.btn_a) {
+                    atk_id = (in.btn_b && ext_moves->dd_mh[0] >= 0) ? ext_moves->dd_mh[0]
+                           : (ext_moves->dd_mh[1] >= 0 ? ext_moves->dd_mh[1] : profile->dd_l);
+                } else {
+                    atk_id = profile->dd_l;
+                }
                 voice_slot = 3;
                 launch_vx = 0.0f;
                 spawn_kind = 4;
@@ -1279,36 +1464,69 @@ struct Fighter {
                 launch_vx = 0.0f;
                 spawn_kind = 1;
             } else if (!grounded) {
-                // Aerial Normals (EFZ.exe verified: 230/231/232, Mai: 210/211/212)
                 attack_height = 2;
-                if (in.btn_a) { wanted_tier = 1; atk_id = profile->p_ja; voice_slot = 0; }
+                if (in.btn_d && ext_moves && ext_moves->air_throw >= 0 && std::abs(opponent_x - x) < 110.0f) {
+                    wanted_tier = 3; atk_id = ext_moves->air_throw; voice_slot = 2;
+                } else if (in.down && in.btn_b && ext_moves && ext_moves->air_2b >= 0) {
+                    wanted_tier = 2; atk_id = ext_moves->air_2b; voice_slot = 1;
+                } else if (in.down && (in.btn_c || in.btn_d) && ext_moves && ext_moves->air_2c >= 0) {
+                    wanted_tier = 3; atk_id = ext_moves->air_2c; voice_slot = 2;
+                } else if (in.btn_a) { wanted_tier = 1; atk_id = profile->p_ja; voice_slot = 0; }
                 else if (in.btn_b) { wanted_tier = 2; atk_id = profile->p_jb; voice_slot = 1; }
                 else { wanted_tier = 3; atk_id = profile->p_jc; voice_slot = 2; }
             } else if (in.down) {
-                // Crouching Normals (EFZ.exe verified: 204=2A, 205=2B, 206=2C)
                 attack_height = 1;
-                if (in.btn_a) { wanted_tier = 1; atk_id = profile->p_2a; voice_slot = 0; }
+                if (cur_fwd && (in.btn_c || in.btn_d) && ext_moves && ext_moves->cmd_3c >= 0) {
+                    wanted_tier = 3; atk_id = ext_moves->cmd_3c; voice_slot = 2;
+                } else if (in.btn_a) { wanted_tier = 1; atk_id = profile->p_2a; voice_slot = 0; }
                 else if (in.btn_b) { wanted_tier = 2; atk_id = profile->p_2b; voice_slot = 1; }
                 else { wanted_tier = 3; atk_id = profile->p_2c; voice_slot = 2; }
+            } else if (grounded && dash_frames > 0 && dash_dir > 0 && ext_moves && ext_moves->dash_atk[0] >= 0) {
+                int di = in.btn_a ? 0 : (in.btn_b ? 1 : 2);
+                atk_id = (ext_moves->dash_atk[di] >= 0) ? ext_moves->dash_atk[di] : ext_moves->dash_atk[0];
+                wanted_tier = in.btn_a ? 1 : (in.btn_b ? 2 : 3);
+                voice_slot = di;
+            } else if (grounded && cur_back && in.down && (in.btn_a || in.btn_b || in.btn_c) && ext_moves && ext_moves->extra_norm[0] >= 0) {
+                int cnt_en = 0;
+                for (int k = 0; k < 24; ++k) if (ext_moves->extra_norm[k] >= 0) cnt_en++;
+                atk_id = ext_moves->extra_norm[(ext_norm_cycle++) % std::max(1, cnt_en)];
+                wanted_tier = in.btn_a ? 1 : (in.btn_b ? 2 : 3);
+                voice_slot = 1;
             } else if (cur_fwd && (in.btn_a || in.btn_b || in.btn_c)) {
-                // Command Normals (EFZ.exe verified: 207=6A, 208=6B, 209=6C)
-                if (in.btn_a) { wanted_tier = 1; atk_id = 207; voice_slot = 0; }
-                else if (in.btn_b) { wanted_tier = 2; atk_id = 208; voice_slot = 1; }
-                else { wanted_tier = 3; atk_id = 209; voice_slot = 2; }
+                if (in.btn_a) { wanted_tier = 1; atk_id = (ext_moves && ext_moves->cmd_6a >= 0) ? ext_moves->cmd_6a : 207; voice_slot = 0; }
+                else if (in.btn_b) { wanted_tier = 2; atk_id = (ext_moves && ext_moves->cmd_6b >= 0) ? ext_moves->cmd_6b : 208; voice_slot = 1; }
+                else { wanted_tier = 3; atk_id = (ext_moves && ext_moves->cmd_6c >= 0) ? ext_moves->cmd_6c : 209; voice_slot = 2; }
             } else {
-                // Standing Normals (EFZ.exe verified: 200=5A, 201=5B, 203=5C, 209=5D/6C)
+                bool close_range = (std::abs(opponent_x - x) < 115.0f);
                 if (in.btn_a) { wanted_tier = 1; atk_id = profile->p_5a; voice_slot = 0; }
-                else if (in.btn_b) { wanted_tier = 2; atk_id = profile->p_5b; voice_slot = 1; }
+                else if (in.btn_b) { wanted_tier = 2; atk_id = (close_range && ext_moves && ext_moves->close_5b >= 0) ? ext_moves->close_5b : profile->p_5b; voice_slot = 1; }
                 else if (in.btn_c) { wanted_tier = 3; atk_id = profile->p_5c; voice_slot = 2; }
+                else if (cur_back && ext_moves && ext_moves->taunt >= 0) { wanted_tier = 1; atk_id = ext_moves->taunt; voice_slot = 5; }
+                else if (close_range && profile->p_throw >= 0) { wanted_tier = 3; atk_id = profile->p_throw; voice_slot = 2; }
                 else { wanted_tier = 3; atk_id = profile->p_5d; voice_slot = 3; }
             }
 
             if (is_cancel && wanted_tier <= move_tier) return false;
 
             if (wanted_tier == 5) {
+                int lv_fx = (power >= 3000) ? 2 : ((power >= 2000) ? 1 : 0);
                 power -= 1000;
-                super_freeze = 14;
-                fx.spawn_spark(1, x, y - 95.0f, facing_right); // Huge blue-white Super Flash!
+                super_freeze = 14 + lv_fx * 4;
+                if (lv_fx == 2) {
+                    fx.spawn_spark(70, x, y - 95.0f, facing_right);
+                    fx.spawn_spark(71, x, y - 95.0f, facing_right);
+                } else if (lv_fx == 1) {
+                    fx.spawn_spark(68, x, y - 95.0f, facing_right);
+                    fx.spawn_spark(69, x, y - 95.0f, facing_right);
+                } else {
+                    fx.spawn_spark(1, x, y - 95.0f, facing_right);
+                    fx.spawn_spark(67, x, y - 95.0f, facing_right);
+                }
+                spawn_char_aura(lv_fx, x, y - 80.0f);
+                std::string ln_inst = to_lower_str(char_name);
+                if (ln_inst == "mai" || ln_inst == "misuzu" || ln_inst == "exnanase" || ln_inst == "mishio") {
+                    install_timer = 480;
+                }
                 sounds.play(sounds.se_super ? sounds.se_super : sounds.se_special);
             } else if (wanted_tier == 4) {
                 add_power(45);
@@ -1362,15 +1580,33 @@ struct Fighter {
             action_locked = false;
             move_tier = 0;
             dash_frames = 0;
-            fx.spawn_spark(blue_ic ? 1 : 0, x, y - 80.0f, facing_right);
+            super_freeze = blue_ic ? 16 : 12;
+            if (blue_ic) wakeup_invuln = std::max(wakeup_invuln, 8);
+            fx.spawn_spark(blue_ic ? 52 : 72, x, y - 80.0f, facing_right);
             fx.spawn_spark(8, x, static_cast<float>(kGroundY) - 6.0f, facing_right);
+            spawn_char_aura(3, x, y - 75.0f);
             sounds.play(sounds.se_special ? sounds.se_special : sounds.se_confirm);
-            set_pattern_by_id(grounded ? 0 : 9, false);
+            set_pattern_by_id((grounded && find_pattern_index(171) >= 0) ? 171 : (grounded ? 0 : 9), false);
         }
 
         if (stun_frames > 0) {
             stun_frames--;
             vx *= 0.86f;
+            if (flash_guard && in.btn_d && hp > 0 && stun_frames > 2) {
+                int32_t rg_pat = !grounded ? 170 : (in.down ? 169 : 168);
+                if (find_pattern_index(rg_pat) >= 0) {
+                    stun_frames = 3;
+                    flash_guard = false;
+                    recoil_window = 10;
+                    add_power(180);
+                    rf_gauge = std::min(1000, rf_gauge + 160);
+                    guard_gauge = std::min(1000, guard_gauge + 120);
+                    fx.spawn_spark(17, x, y - 72.0f, facing_right);
+                    fx.spawn_spark(40, x, y - 72.0f, facing_right);
+                    sounds.play(sounds.se_guard ? sounds.se_guard : sounds.se_confirm);
+                    set_pattern_by_id(rg_pat, true);
+                }
+            }
             // Air recovery when airborne near end of hitstun
             if (!grounded && hp > 0 && stun_frames <= 6 && any_atk) {
                 stun_frames = 0;
@@ -1379,7 +1615,7 @@ struct Fighter {
                 vy = -4.5f;
                 vx = facing_right ? -3.0f : 3.0f;
                 fx.spawn_spark(8, x, y - 50.0f, facing_right);
-                set_pattern_by_id(9, false);
+                set_pattern_by_id((find_pattern_index(167) >= 0) ? 167 : 9, false);
             } else if (stun_frames == 0 && hp > 0) {
                 action_locked = false;
                 move_tier = 0;
@@ -1417,7 +1653,12 @@ struct Fighter {
             }
         } else if (!round_over && !action_locked) {
             if (grounded) {
-                facing_right = (opponent_x >= x);
+                bool new_face = (opponent_x >= x);
+                if (new_face != facing_right) {
+                    facing_right = new_face;
+                    int32_t tpat = in.down ? 8 : 16;
+                    if (find_pattern_index(tpat) >= 0) set_pattern_by_id(tpat, false);
+                }
             }
 
             if (try_launch_attack(false)) {
@@ -1459,9 +1700,10 @@ struct Fighter {
                     set_pattern_by_id(profile->p_idle, false);
                 }
             } else if (!grounded) {
-                // Mid-air Double Jump (14/15/16) & Air Dash (165/166), once per jump
-                if (!air_dash_used && (dbl_fwd || dbl_back || in.btn_dash)) {
-                    air_dash_used = true;
+                // Mid-air Double Jump (14/15/16) & Air Dash (165/166): Kanna gets 2x air-dash per jump!
+                int max_air_dashes = (to_lower_str(char_name) == "kanna") ? 2 : 1;
+                if (air_dash_count < max_air_dashes && (dbl_fwd || dbl_back || in.btn_dash)) {
+                    air_dash_count++;
                     dash_frames = 11;
                     dash_dir = (dbl_back || (in.btn_dash && cur_back)) ? -1 : 1;
                     vy = -1.2f;
@@ -1487,12 +1729,25 @@ struct Fighter {
         x += vx;
         if (!grounded) {
             y += vy;
-            vy += (dash_frames > 0) ? (profile->gravity * 0.3f) : profile->gravity;
+            bool kanna_glide = (!action_locked && stun_frames == 0 && hp > 0 && in.up &&
+                                to_lower_str(char_name) == "kanna" && vy > -1.0f);
+            float grav_mul = (dash_frames > 0) ? 0.3f
+                             : ((stun_frames > 0 && juggle_hits > 3)
+                                ? (1.0f + std::min(1.6f, static_cast<float>(juggle_hits - 3) * 0.16f))
+                                : (kanna_glide ? 0.30f : 1.0f));
+            if (kanna_glide) {
+                if (in.right) vx = std::min(3.8f, vx + 0.35f);
+                else if (in.left) vx = std::max(-3.8f, vx - 0.35f);
+            }
+            vy += profile->gravity * grav_mul;
             if (y >= static_cast<float>(kGroundY)) {
+                float land_vy = vy;
+                juggle_hits = 0;
+                wall_bounced = 0;
                 y = static_cast<float>(kGroundY);
                 vy = 0.0f;
                 grounded = true;
-                air_dash_used = false;
+                air_dash_count = 0;
                 double_jump_used = false;
                 if (hp <= 0) {
                     // Authentic EFZ KO ground impact: slam/bounce (pat 97) -> lie flat (pat 99)!
@@ -1510,6 +1765,9 @@ struct Fighter {
                     if (find_pattern_index(97) >= 0) set_pattern_by_id(97, true);
                     else set_pattern_by_id(profile->p_wakeup, true);
                 } else if (stun_frames == 0) {
+                    if (land_vy > 3.5f) {
+                        fx.spawn_spark(32, x, static_cast<float>(kGroundY) - 4.0f, facing_right);
+                    }
                     action_locked = false;
                     move_tier = 0;
                     set_pattern_by_id(profile->p_idle, false);
@@ -1640,6 +1898,10 @@ struct Fighter {
                 }
             }
             if (dead) {
+                if (e.pat_idx >= 0 && static_cast<size_t>(e.pat_idx) < pat.patterns.size()) {
+                    int32_t dead_pid = pat.patterns[static_cast<size_t>(e.pat_idx)].id;
+                    spawn_sub_children(dead_pid, 0, e.x, e.y, e.facing_right, e.sub_chain_depth);
+                }
                 if (e.pat_idx == crow_dive_idx || companion_mode == 2) {
                     crow_diving = false;
                     if (companion_mode == 2) { crow_x = e.x; crow_y = static_cast<float>(kGroundY); }
@@ -1991,44 +2253,60 @@ struct Fighter {
     }
 };
 
-InputState compute_ai_input(Fighter& ai, const Fighter& target) {
+InputState compute_ai_input(Fighter& ai, const Fighter& target, int cpu_lv = 4) {
     InputState in;
     float dist = target.x - ai.x;
     float adist = std::fabs(dist);
 
-    // Chain cancel on hit!
-    if (ai.action_locked && ai.move_has_hit && ai.move_tier > 0 && ai.move_tier < 4 && (std::rand() % 100) < 42) {
+    int lv = std::max(1, std::min(8, cpu_lv));
+    std::string aname = to_lower_str(ai.char_name);
+    bool is_zoner = (aname == "shiori" || aname == "nayuki" || aname == "kano" || aname == "misuzu" || aname == "kanna");
+    bool is_rush  = (aname == "ayu" || aname == "nanase" || aname == "exnanase" || aname == "akane" || aname == "ikumi" || aname == "makoto" || aname == "mio");
+
+    if (!ai.grounded && ai.stun_frames > 0 && ai.stun_frames <= 6 && (std::rand() % 10) < lv) {
+        in.btn_a = true;
+        return in;
+    }
+    if (ai.flash_guard && ai.stun_frames > 2 && lv >= 5 && (std::rand() % 100) < (lv * 7)) {
+        in.btn_d = true;
+        return in;
+    }
+    if (ai.action_locked && ai.move_has_hit && ai.move_tier > 0 && ai.move_tier < 5 && (std::rand() % 100) < (16 + lv * 9)) {
         if (ai.move_tier == 1) in.btn_b = true;
         else if (ai.move_tier == 2) in.btn_c = true;
         else if (ai.move_tier == 3) in.btn_sp = true;
+        else if (ai.move_tier == 4 && ai.power >= 1000 && lv >= 4) { in.btn_sp = true; in.btn_c = true; }
         return in;
     }
 
     if (ai.ai_timer <= 0) {
-        ai.ai_timer = 14 + (std::rand() % 24);
+        int base_cd = std::max(5, 22 - lv * 2);
+        ai.ai_timer = base_cd + (std::rand() % std::max(6, 26 - lv * 2));
         int r = std::rand() % 100;
-        if (adist > 180.0f) {
-            if (r < 35) ai.ai_action = 6;      // forward dash
-            else if (r < 80) ai.ai_action = 1; // walk forward
-            else ai.ai_action = 7;             // jump forward
-        } else if (adist < 98.0f) {
-            if (r < 28) ai.ai_action = 3;      // light
-            else if (r < 52) ai.ai_action = 4; // med/heavy
-            else if (r < 68) ai.ai_action = 5; // crouch kick
-            else if (r < 82) ai.ai_action = 8; // special / super
-            else ai.ai_action = 2;             // retreat
+        if (adist > 185.0f) {
+            if (is_zoner && r < 48) ai.ai_action = 8;
+            else if (is_rush && r < 55) ai.ai_action = 6;
+            else if (r < 35) ai.ai_action = 6;
+            else if (r < 80) ai.ai_action = 1;
+            else ai.ai_action = 7;
+        } else if (adist < 102.0f) {
+            if (r < 28) ai.ai_action = 3;
+            else if (r < 54) ai.ai_action = 4;
+            else if (r < 70) ai.ai_action = 5;
+            else if (r < (78 + lv * 2)) ai.ai_action = 8;
+            else ai.ai_action = 2;
         } else {
-            if (r < 32) ai.ai_action = 1;
+            if (is_zoner && r < 45) ai.ai_action = 8;
+            else if (r < 32) ai.ai_action = 1;
             else if (r < 58) ai.ai_action = 4;
-            else if (r < 75) ai.ai_action = 8;
+            else if (r < 76) ai.ai_action = 8;
             else if (r < 88) ai.ai_action = 7;
             else ai.ai_action = 2;
         }
     }
     ai.ai_timer--;
 
-    // Reactive blocking
-    if (target.action_locked && adist < 145.0f && (ai.ai_timer % 3 != 0)) {
+    if (target.action_locked && adist < 155.0f && (std::rand() % 10) < (2 + lv)) {
         if (dist > 0) in.left = true;
         else in.right = true;
         return in;
@@ -2124,12 +2402,16 @@ void check_close_throw_and_recoil(Fighter& p1, Fighter& p2, const InputState& in
     if (dist > 78.0f || !p1.grounded || !p2.grounded) return;
     bool t1 = !p1.action_locked && p1.stun_frames == 0 && in1.btn_d && ((p1.facing_right && in1.right) || (!p1.facing_right && in1.left));
     bool t2 = !p2.action_locked && p2.stun_frames == 0 && in2.btn_d && ((p2.facing_right && in2.right) || (!p2.facing_right && in2.left));
-    if (t1 && t2) {
-        // Throw Tech!
-        p1.vx = (p1.x < p2.x ? -7.5f : 7.5f);
-        p2.vx = (p2.x < p1.x ? -7.5f : 7.5f);
-        fx.spawn_spark(2, (p1.x + p2.x) * 0.5f, p1.y - 80.0f, true);
-        sounds.play(sounds.se_guard);
+    if ((t1 && (t2 || (in2.btn_d && p2.stun_frames == 0))) ||
+        (t2 && (in1.btn_d && p1.stun_frames == 0))) {
+        // Authentic EFZ Throw Tech (拆投): mutual bounce, 0 damage, guard flash!
+        p1.vx = (p1.x < p2.x ? -4.8f : 4.8f);
+        p2.vx = (p2.x < p1.x ? -4.8f : 4.8f);
+        float mx = (p1.x + p2.x) * 0.5f;
+        float my = p1.y - 80.0f;
+        fx.spawn_spark(2, mx, my, true);
+        fx.spawn_spark(14, mx, my, false);
+        sounds.play(sounds.se_guard ? sounds.se_guard : sounds.se_confirm);
         hitstop = 6;
     } else if (t1 && p2.wakeup_invuln == 0) {
         p1.set_pattern_by_id(p1.profile->p_throw, true);
@@ -2147,7 +2429,8 @@ void check_close_throw_and_recoil(Fighter& p1, Fighter& p2, const InputState& in
 }
 
 bool check_attack_hit(Fighter& atk, Fighter& def, const InputState& def_in,
-                      const SoundBank& sounds, EffectSystem& fx, int& hitstop, bool infinite_hp) {
+                      const SoundBank& sounds, EffectSystem& fx, int& hitstop, bool infinite_hp,
+                      int& cam_shake, int& atk_score, int dmg_pct = 100) {
     // Also check attacker's active projectiles / sub-entities (pat >= 400) against defender!
     bool hit_any = false;
     int dx2, dy2, dtw2, dth2;
@@ -2190,11 +2473,15 @@ bool check_attack_hit(Fighter& atk, Fighter& def, const InputState& def_in,
                     if (def.wakeup_invuln > 0) continue;
                     bool guarded = !def.action_locked && def.is_holding_back(def_in);
                     int p_norm = (p_dmg >= 100) ? std::max(10, p_dmg / 10) : std::max(10, p_dmg);
-                    int dealt = def.take_hit(p_norm, guarded, 4, atk.combo_count + 1, false, false, e.x, sounds, fx, infinite_hp);
+                    if (atk.install_timer > 0) p_norm = (p_norm * 115) / 100;
+                    p_norm = std::max(4, (p_norm * dmg_pct) / 100);
+                    int dealt = def.take_hit(p_norm, guarded, 4, atk.combo_count + 1, false, false, e.x, sounds, fx, infinite_hp, def.grounded ? ef.hit_pat_gnd : ef.hit_pat_air);
+                    if (!guarded) { atk_score += dealt * 20; cam_shake = std::max(cam_shake, 4); }
                     atk.add_power(guarded ? 55 : 95);
                     float sx = static_cast<float>((std::max(p_rc.x, d_rc.x) + std::min(p_rc.x + p_rc.w, d_rc.x + d_rc.w)) / 2);
                     float sy = static_cast<float>((std::max(p_rc.y, d_rc.y) + std::min(p_rc.y + p_rc.h, d_rc.y + d_rc.h)) / 2);
-                    fx.spawn_spark(guarded ? 14 : 0, sx, sy, e.facing_right);
+                    fx.spawn_spark(guarded ? (def.grounded ? 14 : 16) : 0, sx, sy, e.facing_right);
+                    if (!guarded) atk.spawn_sub_children(eanim.id, 1, sx, sy, e.facing_right, e.sub_chain_depth);
                     hitstop = guarded ? 3 : 5;
                     if (!guarded) {
                         if (def.stun_frames > 0 && atk.combo_display_timer > 0) {
@@ -2356,8 +2643,54 @@ bool check_attack_hit(Fighter& atk, Fighter& def, const InputState& def_in,
                     def.x = atk.x + dir_t * static_cast<float>(th_hook->p2 * kScale);
                     if (def.find_pattern_index(th_hook->p1) >= 0) def.set_pattern_by_id(th_hook->p1, true);
                 }
+                bool is_norm_throw = (atk.pat_idx >= 0 && static_cast<size_t>(atk.pat_idx) < atk.pat.patterns.size() &&
+                                      atk.pat.patterns[static_cast<size_t>(atk.pat_idx)].id == atk.profile->p_throw);
+                if (is_norm_throw && !th_hook && def.grounded && def.stun_frames == 0 && def_in.btn_d) {
+                    // Authentic EFZ Throw Tech (拆投) on normal throw connect
+                    float tdir = (def.x >= atk.x) ? 1.0f : -1.0f;
+                    atk.vx = -tdir * 4.8f;
+                    def.vx = tdir * 4.8f;
+                    atk.action_locked = false;
+                    atk.set_pattern_by_id(atk.profile->p_idle, false);
+                    float tx = (atk.x + def.x) * 0.5f;
+                    float ty = def.y - 76.0f;
+                    fx.spawn_spark(2, tx, ty, atk.facing_right);
+                    fx.spawn_spark(14, tx, ty, def.facing_right);
+                    sounds.play(sounds.se_guard ? sounds.se_guard : sounds.se_confirm);
+                    hitstop = 6;
+                    return true;
+                }
+                if (!guarded && is_norm_throw && atk.ext_moves && atk.ext_moves->throw_hit >= 0 &&
+                    atk.find_pattern_index(atk.ext_moves->throw_hit) >= 0) {
+                    atk.set_pattern_by_id(atk.ext_moves->throw_hit, true);
+                }
+                if (atk.install_timer > 0) norm_dmg = (norm_dmg * 115) / 100;
+                norm_dmg = std::max(4, (norm_dmg * dmg_pct) / 100);
+                if (def.recoil_window > 0 && guarded) {
+                    float rdir = (atk.x >= def.x) ? 1.0f : -1.0f;
+                    atk.vx = rdir * 6.5f;
+                    norm_dmg = 0;
+                }
                 int dealt = def.take_hit(norm_dmg, guarded, atk.move_tier, atk.combo_count + 1,
-                                         is_counter, causes_kd, atk.x, sounds, fx, infinite_hp);
+                                         is_counter, causes_kd, atk.x, sounds, fx, infinite_hp,
+                                         def.grounded ? af->hit_pat_gnd : af->hit_pat_air);
+                bool def_corner = (def.x <= kStageMargin + 14.0f || def.x >= kStageWorldW - kStageMargin - 14.0f);
+                if (def_corner) {
+                    float back_dir = (atk.x >= def.x) ? 1.0f : -1.0f;
+                    atk.vx = back_dir * (guarded ? 4.8f : 5.6f);
+                    if (!guarded && def.hp > 0 && def.wall_bounced == 0 && (atk.move_tier == 5 || std::abs(af->kb_vx) >= 160)) {
+                        def.wall_bounced = 1;
+                        def.vx = back_dir * 5.2f;
+                        def.vy = -6.0f;
+                        def.grounded = false;
+                        fx.spawn_spark(41, def.x, def.y - 70.0f, !atk.facing_right);
+                        cam_shake = std::max(cam_shake, 10);
+                    }
+                }
+                if (!guarded) {
+                    atk_score += dealt * 25 + (atk.combo_count * 150);
+                    if (atk.move_tier >= 4 || is_counter || def.hp <= 0) cam_shake = std::max(cam_shake, (atk.move_tier == 5 || def.hp <= 0) ? 12 : 6);
+                }
                 // Apply real .pat knockback vector int[14] if non-zero
                 if (!guarded && def.hp > 0 && (af->kb_vx != 0 || af->kb_vy != 0)) {
                     float push_dir = (def.x >= atk.x) ? 1.0f : -1.0f;
@@ -2398,16 +2731,23 @@ bool check_attack_hit(Fighter& atk, Fighter& def, const InputState& def_in,
                 float sy = static_cast<float>((iy1 + iy2) / 2);
 
                 if (guarded) {
-                    fx.spawn_spark(2, sx, sy, atk.facing_right);  // EFZ.exe @ 0x768b91 guard ring
-                    fx.spawn_spark(14, sx, sy, atk.facing_right); // Blue guard flash
-                    hitstop = 4;
+                    fx.spawn_spark(2, sx, sy, atk.facing_right);
+                    fx.spawn_spark(def.grounded ? 14 : 16, sx, sy, atk.facing_right);
+                    hitstop = (af->hitstop_atk > 0)
+                        ? std::max(3, std::min(10, static_cast<int>(af->hitstop_atk) - 1))
+                        : 4;
                 } else {
                     int32_t spark_pat = 11;
-                    if (atk.move_tier >= 4) spark_pat = 0;       // Blue burst for special/super
-                    else if (atk.move_tier == 3) spark_pat = 13; // Heavy crimson slash spark
-                    else if (atk.move_tier == 2) spark_pat = 12; // Medium hit spark
+                    if (is_counter) { spark_pat = 4; fx.spawn_spark(15, sx, sy, atk.facing_right); atk.spawn_char_aura(4, sx, sy); }
+                    else if (atk.move_tier == 5) { spark_pat = 15; fx.spawn_spark(0, sx, sy, atk.facing_right); }
+                    else if (atk.move_tier == 4) spark_pat = 0;
+                    else if (atk.move_tier == 3) spark_pat = (af->hit_pat_gnd >= 81 && af->hit_pat_gnd <= 86) ? 17 : 13;
+                    else if (atk.move_tier == 2) spark_pat = 12;
                     fx.spawn_spark(spark_pat, sx, sy, atk.facing_right);
-                    hitstop = (atk.move_tier >= 3) ? 7 : 5;
+                    if (causes_kd) fx.spawn_spark(31, def.x, static_cast<float>(kGroundY) - 6.0f, atk.facing_right);
+                    hitstop = (af->hitstop_atk > 0)
+                        ? std::max(3, std::min(14, static_cast<int>(af->hitstop_atk)))
+                        : ((atk.move_tier >= 3) ? 7 : 5);
 
                     // Update combo counter
                     if (def.stun_frames > 0 && atk.combo_display_timer > 0) {
@@ -2548,11 +2888,43 @@ void draw_hud(SDL_Renderer* ren, SDL_Texture* tex_obj, SDL_Texture* tex_csel_ob,
         SDL_Rect fm_mark{p2_x + bar_w / 3, bar_y, 2, bar_h};
         SDL_RenderFillRect(ren, &fm_mark);
     }
-    // Corner character names below HP bars
-    draw_mini_text(ren, p1.char_name.c_str(), 72, 54, 2, 240, 244, 255);
+    // Full official EFZ character names flush under corner portraits (matching PC HUD)
+    auto full_char_name = [](const std::string& raw) -> const char* {
+        std::string lo = to_lower_str(raw);
+        if (lo == "akane")    return "AKANE SATOMI";
+        if (lo == "akiko")    return "AKIKO MINASE";
+        if (lo == "ayu")      return "AYU TSUKIMIYA";
+        if (lo == "exnanase") return "RUMI NANASE EX";
+        if (lo == "ikumi")    return "IKUMI AMASAWA";
+        if (lo == "kanna")    return "KANNA BI NO MIKOTO";
+        if (lo == "kano")     return "KANO KIRISHIMA";
+        if (lo == "kaori")    return "KAORI MISAKA";
+        if (lo == "mai")      return "MAI KAWASUMI";
+        if (lo == "makoto")   return "MAKOTO SAWATARI";
+        if (lo == "mayu")     return "MAYU SHIINA";
+        if (lo == "minagi")   return "MINAGI TOHNO";
+        if (lo == "mio")      return "MIO KOUZUKI";
+        if (lo == "misaki")   return "MISAKI KAWANA";
+        if (lo == "mishio")   return "MISHIO AMANO";
+        if (lo == "misuzu")   return "MISUZU KAMIO";
+        if (lo == "mizuka")   return "MIZUKA NAGAMORI";
+        if (lo == "mizukab")  return "UNKNOWN";
+        if (lo == "nagamori") return "MIZUKA NAGAMORI";
+        if (lo == "nanase")   return "RUMI NANASE";
+        if (lo == "nayuki")   return "NAYUKI MINASE";
+        if (lo == "nayukib")  return "NAYUKI MINASE";
+        if (lo == "sayuri")   return "SAYURI KURATA";
+        if (lo == "shiori")   return "SHIORI MISAKA";
+        return raw.c_str();
+    };
     {
-        int nw = static_cast<int>(p2.char_name.size()) * 8;
-        draw_mini_text(ren, p2.char_name.c_str(), kLogicalW - 72 - nw, 54, 2, 240, 244, 255);
+        const char* n1 = full_char_name(p1.char_name);
+        const char* n2 = full_char_name(p2.char_name);
+        draw_mini_text(ren, n1, 5, 74, 2, 20, 22, 30);
+        draw_mini_text(ren, n1, 4, 73, 2, 240, 244, 255);
+        int nw = static_cast<int>(std::string(n2).size()) * 8;
+        draw_mini_text(ren, n2, kLogicalW - 3 - nw, 74, 2, 20, 22, 30);
+        draw_mini_text(ren, n2, kLogicalW - 4 - nw, 73, 2, 240, 244, 255);
     }
 
     // 4. Live FPS digits inside center hex above "FPS" (object.dat y=235..243, 8px per digit)
@@ -2599,14 +2971,20 @@ void draw_hud(SDL_Renderer* ren, SDL_Texture* tex_obj, SDL_Texture* tex_csel_ob,
         SDL_Rect hit_dst{x_cur, 124, 56, 30};
         SDL_RenderCopy(ren, tex_obj, &hit_src, &hit_dst);
 
-        // Authentic EFZ 3-line combo readout: DAMAGE + POWER %
-        char dline[32], pline[32];
+        // Authentic EFZ 3-line combo readout using object.dat DAMAGE & POWER bitmap labels
+        char dline[16], pline[16];
         int real_dmg = f.combo_damage * 10; // EFZ displays 10,000-scale HP damage
         float pror = std::max(35.0f, 100.0f - static_cast<float>(std::max(0, c - 1)) * 11.0f);
-        std::snprintf(dline, sizeof(dline), "%4d DAMAGE", real_dmg);
-        std::snprintf(pline, sizeof(pline), "%4.1f POWER", pror);
+        std::snprintf(dline, sizeof(dline), "%4d", real_dmg);
+        std::snprintf(pline, sizeof(pline), "%4.1f", pror);
         draw_mini_text(ren, dline, base_x, 158, 2, 255, 240, 170);
-        draw_mini_text(ren, pline, base_x, 172, 2, 200, 235, 255);
+        SDL_Rect dmg_s{30, 192, 31, 8};
+        SDL_Rect dmg_d{base_x + 38, 155, 62, 16};
+        SDL_RenderCopy(ren, tex_obj, &dmg_s, &dmg_d);
+        draw_mini_text(ren, pline, base_x, 174, 2, 200, 235, 255);
+        SDL_Rect pwr_s{30, 202, 26, 8};
+        SDL_Rect pwr_d{base_x + 38, 171, 52, 16};
+        SDL_RenderCopy(ren, tex_obj, &pwr_s, &pwr_d);
     };
     draw_combo(p1, 24);
     draw_combo(p2, kLogicalW - 140);
@@ -2616,38 +2994,42 @@ void draw_hud(SDL_Renderer* ren, SDL_Texture* tex_obj, SDL_Texture* tex_csel_ob,
     SDL_Rect bot_dst{0, kLogicalH - 62, kLogicalW, 62};
     SDL_RenderCopy(ren, tex_obj, &bot_src, &bot_dst);
 
-    constexpr int sup_max_w = 196;
-    constexpr int rf_max_w  = 96;
+    constexpr int sup_max_w = 208;
+    constexpr int rf_max_w  = 126;
+    int sp_anim = static_cast<int>((SDL_GetTicks() / 80u) % 3u);
     auto draw_player_gauges = [&](const Fighter& pf, bool is_p1) {
         int lv = std::min(3, pf.power / 1000);
         int fill_w = (pf.power >= 3000) ? sup_max_w : ((pf.power % 1000) * sup_max_w) / 1000;
         if (lv > 0 && fill_w < 16) fill_w = sup_max_w;
         if (fill_w > 0) {
-            int sy = (lv >= 1) ? 127 : 115;
+            // Authentic object.dat SP bars: y=115 (Lv0/1 blue), y=121 (Lv2 red-orange), y=127/133/139 (Lv3 MAX animated ice stripes)
+            int sy = (lv >= 3) ? (127 + sp_anim * 6) : ((lv == 2) ? 121 : 115);
             int sw = std::max(1, (fill_w * 108) / sup_max_w);
             SDL_Rect ssrc = is_p1 ? SDL_Rect{0, sy, sw, 5} : SDL_Rect{216 - sw, sy, sw, 5};
-            SDL_Rect sdst = is_p1 ? SDL_Rect{66, 450, fill_w, 10} : SDL_Rect{kLogicalW - 66 - fill_w, 450, fill_w, 10};
+            SDL_Rect sdst = is_p1 ? SDL_Rect{66, 450, fill_w, 8} : SDL_Rect{kLogicalW - 66 - fill_w, 450, fill_w, 8};
             SDL_RenderCopy(ren, tex_obj, &ssrc, &sdst);
         }
-        // Independent inner RF / IC Gauge (Dark Blue -> Red -> Light Blue)
+        // Authentic RF / IC Gauge inside lower narrow slot (y=466..472) using object.dat y=100..113 bars
         int rf_w = (pf.rf_gauge * rf_max_w) / 1000;
-        if (pf.rf_cycle > 0 && rf_w < 16) rf_w = rf_max_w;
+        if (pf.rf_cycle > 0 && rf_w < 14) rf_w = rf_max_w;
         if (rf_w > 0) {
-            Uint8 rr = (pf.rf_cycle == 1) ? 235 : ((pf.rf_cycle == 2) ? 70 : 30);
-            Uint8 rg = (pf.rf_cycle == 1) ? 55  : ((pf.rf_cycle == 2) ? 205 : 85);
-            Uint8 rb = (pf.rf_cycle == 1) ? 45  : ((pf.rf_cycle == 2) ? 255 : 210);
-            SDL_SetRenderDrawColor(ren, rr, rg, rb, 255);
-            SDL_Rect rdst = is_p1 ? SDL_Rect{184, 434, rf_w, 7} : SDL_Rect{kLogicalW - 184 - rf_w, 434, rf_w, 7};
-            SDL_RenderFillRect(ren, &rdst);
+            int ry = (pf.rf_cycle == 1) ? 100 : ((pf.rf_cycle == 2) ? 108 : 104);
+            int rsw = std::max(1, (rf_w * 60) / rf_max_w);
+            SDL_Rect rsrc = is_p1 ? SDL_Rect{0, ry, rsw, 4} : SDL_Rect{120 - rsw, ry, rsw, 4};
+            SDL_Rect rdst = is_p1 ? SDL_Rect{148, 466, rf_w, 6} : SDL_Rect{kLogicalW - 148 - rf_w, 466, rf_w, 6};
+            SDL_RenderCopy(ren, tex_obj, &rsrc, &rdst);
         }
-        // Corner SP Level Digit inside ring (0=dim, 1=cyan, 2=orange, 3=gold)
-        if (lv > 0) {
-            char lv_str[16];
-            std::snprintf(lv_str, sizeof(lv_str), "%d", lv);
-            Uint8 lr = (lv == 1) ? 80 : 255;
-            Uint8 lg = (lv == 1) ? 215 : ((lv == 2) ? 145 : 225);
-            Uint8 lb = (lv == 1) ? 255 : ((lv == 2) ? 40  : 60);
-            draw_mini_text(ren, lv_str, is_p1 ? 26 : (kLogicalW - 40), 438, 4, lr, lg, lb);
+        // Authentic stylized italic SP Level Digit (1/2/3) from object.dat inside the corner ring!
+        if (lv >= 1 && lv <= 3) {
+            SDL_Rect lsrc = (lv == 1) ? SDL_Rect{1, 145, 22, 28}
+                          : (lv == 2) ? SDL_Rect{23, 145, 26, 27}
+                                      : SDL_Rect{49, 145, 27, 27};
+            int dw = lsrc.w * 2;
+            int dh = lsrc.h * 2;
+            int dx = is_p1 ? (36 - dw / 2) : (kLogicalW - 36 - dw / 2);
+            int dy = 452 - dh / 2;
+            SDL_Rect ldst{dx, dy, dw, dh};
+            SDL_RenderCopy(ren, tex_obj, &lsrc, &ldst);
         }
     };
     draw_player_gauges(p1, true);
@@ -2716,25 +3098,40 @@ SDL_Texture* load_colored_portrait(SDL_Renderer* ren, const std::string& data_ro
     if (char_name == "RANDOM") return nullptr;
     std::string rel = "SYSTEM/" + char_name + "/" + char_name + ".dat";
     std::string full = efz::resolve_path_ci(data_root, rel);
-    const std::vector<efz::ColorRGBA>* cpal = (col.edit_mode && !col.custom_pal.empty())
-        ? &col.custom_pal : nullptr;
-    return load_ui_dat(ren, full, true, true, 0, 120, 140, true, col.slot, cpal);
+    // SYSTEM/<char>/<char>.dat portraits have their own 40-color index layout per slot (0..5),
+    // distinct from in-battle <char>1..6.pal sprite palettes. Use the native portrait slot here
+    // while applying the exact .pal file to in-battle sprites in Fighter::load_character.
+    int portrait_slot = col.edit_mode ? col.edit_idx : col.slot;
+    return load_ui_dat(ren, full, true, true, 0, 120, 140, true, portrait_slot, nullptr);
 }
 
 SDL_Texture* load_win_quote(SDL_Renderer* ren, const std::string& data_root,
-                            const std::string& char_name) {
+                            const std::string& char_name, int opp_slot = -1, bool arcade_clear = false) {
     if (char_name == "RANDOM") return nullptr;
-    int start = std::rand() % 4;
-    for (int k = 0; k < 4; ++k) {
+    std::vector<int> avail;
+    for (int id = 0; id <= 20; ++id) {
         char rel[128];
-        std::snprintf(rel, sizeof(rel), "SYSTEM/%s/%02d.dat", char_name.c_str(), (start + k) % 4);
+        std::snprintf(rel, sizeof(rel), "SYSTEM/%s/%02d.dat", char_name.c_str(), id);
         std::string full = efz::resolve_path_ci(data_root, rel);
         if (!full.empty()) {
-            SDL_Texture* t = load_ui_dat(ren, full, true, true, 0, 120, 141, false, 0, nullptr);
-            if (t) return t;
+            std::ifstream tf(full, std::ios::binary);
+            if (tf.good()) avail.push_back(id);
         }
     }
-    return nullptr;
+    if (avail.empty()) return nullptr;
+    int pick = avail[static_cast<size_t>(std::rand()) % avail.size()];
+    if (arcade_clear && std::find(avail.begin(), avail.end(), 20) != avail.end()) {
+        pick = 20;
+    } else if (opp_slot >= 0) {
+        int rival_id = 10 + (opp_slot % 7);
+        if (std::find(avail.begin(), avail.end(), rival_id) != avail.end() && (std::rand() % 2 == 0)) {
+            pick = rival_id;
+        }
+    }
+    char rel[128];
+    std::snprintf(rel, sizeof(rel), "SYSTEM/%s/%02d.dat", char_name.c_str(), pick);
+    std::string full = efz::resolve_path_ci(data_root, rel);
+    return load_ui_dat(ren, full, true, true, 0, 120, 141, false, 0, nullptr);
 }
 
 InputState poll_pad_input(SDL_GameController* pad, bool prev_btns[6]) {
@@ -2835,16 +3232,20 @@ int main(int argc, char* argv[]) {
         ren, efz::resolve_path_ci(data_root, "SYSTEM/object.dat"), true, true, 0, 120, 140, true);
     SDL_Texture* tex_winner = load_ui_dat(
         ren, efz::resolve_path_ci(data_root, "SYSTEM/WINNER.dat"), true, true, 0, 120, 141, true);
+    SDL_Texture* tex_score = load_ui_dat(
+        ren, efz::resolve_path_ci(data_root, "SYSTEM/score.dat"), true, true, 255, 0, 255, false);
     SDL_Texture* tex_result = load_ui_dat(
         ren, efz::resolve_path_ci(data_root, "SYSTEM/result.dat"), true, true, 0, 120, 141, true);
     SDL_Texture* tex_cfg_bg = load_ui_dat(
         ren, efz::resolve_path_ci(data_root, "SYSTEM/config_bg.dat"), true, false);
+    SDL_Texture* tex_cfg_alt = load_ui_dat(
+        ren, efz::resolve_path_ci(data_root, "SYSTEM/CONFIG.dat"), true, false);
     SDL_Texture* tex_cfg_ob = load_ui_dat(
         ren, efz::resolve_path_ci(data_root, "SYSTEM/config_ob.dat"), true, true, 255, 0, 255, false);
     SDL_Texture* tex_replay_bg = load_ui_dat(
         ren, efz::resolve_path_ci(data_root, "SYSTEM/replay_bg.dat"), true, false);
     SDL_Texture* tex_replay_ob = load_ui_dat(
-        ren, efz::resolve_path_ci(data_root, "SYSTEM/REPLAY.dat"), true, true, 255, 0, 255, false);
+        ren, efz::resolve_path_ci(data_root, "SYSTEM/REPLAY.dat"), true, true, 254, 0, 255, false);
     SDL_Texture* tex_win_portrait = nullptr;
     SDL_Texture* tex_win_quote = nullptr;
     SDL_Texture* tex_stfr = load_ui_dat(ren, efz::resolve_path_ci(data_root, "SYSTEM/stfr.dat"), true, false);
@@ -2906,6 +3307,9 @@ int main(int argc, char* argv[]) {
     bool show_boxes = false;
     bool p2_ai = true;
     int hitstop = 0;
+    int cam_shake = 0;
+    int p1_score = 0;
+    int p2_score = 0;
     int ko_timer = 0;
 
     bool prev_p1_btns[6] = {};
@@ -2914,19 +3318,48 @@ int main(int argc, char* argv[]) {
     int rounds_to_win = 2; // configurable in CONFIG (1, 2, or 3)
     int cfg_cursor = 0;
     int result_timer = 0;
+    int continue_cursor = 0;   // 0=YES, 1=NO (Arcade defeat continue box)
+    int continue_frames = 600; // 10s countdown (9..0)
     int cfg_fps_idx = 1;       // 0=30FPS, 1=60FPS
     int cfg_dmg_idx = 1;       // 0=50%, 1=100%, 2=200%
     int cfg_fx_idx  = 1;       // 0=Simple, 1=Normal
     int cfg_cpu_lv  = 2;       // 1..4
+    int gallery_idx = 0;       // 0..174 for SYSTEM/NL/nl000..174.dat
+    SDL_Texture* tex_gallery = nullptr;
+    int records_char_idx = 0;  // 0..23
+    SDL_Texture* tex_rec_portrait = nullptr;
+    efz::CharRecord char_records[24] = {};
+    int render_frame_parity = 0;
 
-    struct ReplaySlot {
-        bool valid = false;
-        int p1_slot = 0, p2_slot = 1, stage_idx = 0;
-        std::vector<uint16_t> p1_frames;
-        std::vector<uint16_t> p2_frames;
+    efz::ReplaySlot replay_slots[9];
+    efz::ReplaySlot live_recording;
+
+    auto persist_config = [&]() {
+        efz::SavedConfig sc;
+        sc.fps_idx = cfg_fps_idx;
+        sc.dmg_idx = cfg_dmg_idx;
+        sc.fx_idx  = cfg_fx_idx;
+        sc.cpu_lv  = cfg_cpu_lv;
+        sc.rounds_to_win = rounds_to_win;
+        sc.bgm_vol = sounds.bgm_vol;
+        sc.se_vol  = sounds.se_vol;
+        efz::save_config(data_root, sc);
     };
-    ReplaySlot replay_slots[9];
-    ReplaySlot live_recording;
+    {
+        efz::SavedConfig sc;
+        if (efz::load_config(data_root, sc)) {
+            cfg_fps_idx = sc.fps_idx;
+            cfg_dmg_idx = sc.dmg_idx;
+            cfg_fx_idx  = sc.fx_idx;
+            cfg_cpu_lv  = sc.cpu_lv;
+            rounds_to_win = sc.rounds_to_win;
+            sounds.bgm_vol = sc.bgm_vol;
+            sounds.se_vol  = sc.se_vol;
+            if (audio_ok) sounds.apply_volumes();
+        }
+        efz::load_records(data_root, char_records);
+        efz::load_all_replays(data_root, replay_slots);
+    }
     bool replay_playing = false;
     int replay_play_slot = -1;
     size_t replay_play_frame = 0;
@@ -3056,6 +3489,22 @@ int main(int argc, char* argv[]) {
         cam_x = 160.0f; cam_y = 240.0f;
         p1.reset_round(530.0f, true, true);
         p2.reset_round(750.0f, false, true);
+        if (!replay_playing && mode != GameMode::Practice) {
+            if (gslot1 >= 0 && gslot1 < 24 && gslot1 != 22) char_records[gslot1].uses++;
+            if (gslot2 >= 0 && gslot2 < 24 && gslot2 != 22) char_records[gslot2].uses++;
+            efz::save_records(data_root, char_records);
+        }
+        auto try_intro_pose = [](Fighter& f) {
+            static constexpr int32_t kIntros[] = {190, 189, 188, 187, 186, 185};
+            for (int32_t ip : kIntros) {
+                if (f.find_pattern_index(ip) >= 0) {
+                    f.set_pattern_by_id(ip, false);
+                    break;
+                }
+            }
+        };
+        try_intro_pose(p1);
+        try_intro_pose(p2);
 
         if (mode == GameMode::VsHuman) p2_ai = (pads[1] == nullptr);
         else if (mode == GameMode::Practice) p2_ai = false;
@@ -3072,7 +3521,7 @@ int main(int argc, char* argv[]) {
         if (audio_ok) sounds.play_bgm(10 + stage_idx, true);
         fx.clear_sparks();
         if (!replay_playing) {
-            live_recording = ReplaySlot{};
+            live_recording = efz::ReplaySlot{};
         }
         fx.start_round_intro(round_num);
                 state = AppState::Battle;
@@ -3207,26 +3656,40 @@ int main(int argc, char* argv[]) {
                 int delta = menu_left ? -1 : 1;
                 if (cfg_cursor == 0) {
                     cfg_fps_idx = (cfg_fps_idx + 1) % 2;
+                    persist_config();
                     sounds.play(sounds.se_confirm);
                 } else if (cfg_cursor == 1) {
                     cfg_dmg_idx = (cfg_dmg_idx + (delta > 0 ? 1 : 2)) % 3;
+                    persist_config();
                     sounds.play(sounds.se_confirm);
                 } else if (cfg_cursor == 2) {
                     cfg_fx_idx = (cfg_fx_idx + 1) % 2;
+                    persist_config();
                     sounds.play(sounds.se_confirm);
                 } else if (cfg_cursor == 3) {
                     cfg_cpu_lv = std::max(1, std::min(4, cfg_cpu_lv + delta));
+                    persist_config();
                     sounds.play(sounds.se_confirm);
                 } else if (cfg_cursor == 4) {
                     rounds_to_win = std::max(1, std::min(3, rounds_to_win + delta));
+                    persist_config();
                     sounds.play(sounds.se_confirm);
                 } else if (cfg_cursor == 5 && menu_confirm) {
-                    show_boxes = !show_boxes;
                     sounds.play(sounds.se_confirm);
+                    gallery_idx = 0;
+                    if (tex_gallery) { SDL_DestroyTexture(tex_gallery); tex_gallery = nullptr; }
+                    char nl_rel[64];
+                    std::snprintf(nl_rel, sizeof(nl_rel), "SYSTEM/NL/nl%03d.dat", gallery_idx);
+                    tex_gallery = load_ui_dat(ren, efz::resolve_path_ci(data_root, nl_rel), true, false);
+                    state = AppState::Gallery;
+                    continue;
                 } else if (cfg_cursor == 6 && menu_confirm) {
-                    sounds.bgm_vol = (sounds.bgm_vol >= 100) ? 40 : (sounds.bgm_vol + 20);
-                    sounds.apply_volumes();
                     sounds.play(sounds.se_confirm);
+                    records_char_idx = 0;
+                    if (tex_rec_portrait) { SDL_DestroyTexture(tex_rec_portrait); tex_rec_portrait = nullptr; }
+                    tex_rec_portrait = load_colored_portrait(ren, data_root, kGridRoster[records_char_idx], ColorChoice{});
+                    state = AppState::Records;
+                    continue;
                 } else if (cfg_cursor == 7 && menu_confirm) {
                     sounds.play(sounds.se_cancel);
                     if (audio_ok) sounds.stop_bgm();
@@ -3243,9 +3706,10 @@ int main(int argc, char* argv[]) {
 
             SDL_SetRenderDrawColor(ren, 255, 255, 255, 255);
             SDL_RenderClear(ren);
-            if (tex_cfg_bg) {
+            SDL_Texture* active_cfg_bg = tex_cfg_bg ? tex_cfg_bg : tex_cfg_alt;
+            if (active_cfg_bg) {
                 SDL_Rect dst{0, 0, kLogicalW, kLogicalH};
-                SDL_RenderCopy(ren, tex_cfg_bg, nullptr, &dst);
+                SDL_RenderCopy(ren, active_cfg_bg, nullptr, &dst);
             }
             if (tex_cfg_ob) {
                 SDL_Rect hdr_s{0, 4, 320, 14};
@@ -3275,6 +3739,103 @@ int main(int argc, char* argv[]) {
                         SDL_RenderFillRect(ren, &ul);
                     }
                 }
+            }
+            SDL_RenderPresent(ren);
+            continue;
+        }
+
+        // ---------------- STATE: GALLERY (Config Row 5: ロード画面閲覧 175 NL Artworks) ----------------
+        if (state == AppState::Gallery) {
+            int prev_g = gallery_idx;
+            if (menu_left)  { gallery_idx = (gallery_idx + 174) % 175; sounds.play(sounds.se_move); }
+            if (menu_right) { gallery_idx = (gallery_idx + 1) % 175;   sounds.play(sounds.se_move); }
+            if (menu_up)    { gallery_idx = (gallery_idx + 165) % 175; sounds.play(sounds.se_move); }
+            if (menu_down)  { gallery_idx = (gallery_idx + 10) % 175;  sounds.play(sounds.se_move); }
+            if (gallery_idx != prev_g) {
+                if (tex_gallery) { SDL_DestroyTexture(tex_gallery); tex_gallery = nullptr; }
+                char nl_rel[64];
+                std::snprintf(nl_rel, sizeof(nl_rel), "SYSTEM/NL/nl%03d.dat", gallery_idx);
+                tex_gallery = load_ui_dat(ren, efz::resolve_path_ci(data_root, nl_rel), true, false);
+            }
+            if (menu_cancel || btn_plus) {
+                sounds.play(sounds.se_cancel);
+                state = AppState::Config;
+                continue;
+            }
+            SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
+            SDL_RenderClear(ren);
+            if (tex_gallery) {
+                SDL_Rect dst{0, 0, kLogicalW, kLogicalH};
+                SDL_RenderCopy(ren, tex_gallery, nullptr, &dst);
+            }
+            char gtxt[32];
+            std::snprintf(gtxt, sizeof(gtxt), "NO.%03d / 175", gallery_idx + 1);
+            SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+            SDL_SetRenderDrawColor(ren, 8, 12, 26, 170);
+            SDL_Rect gbar{kLogicalW - 126, kLogicalH - 28, 118, 22};
+            SDL_RenderFillRect(ren, &gbar);
+            draw_mini_text(ren, gtxt, kLogicalW - 118, kLogicalH - 22, 2, 240, 246, 255);
+            SDL_RenderPresent(ren);
+            continue;
+        }
+
+        // ---------------- STATE: RECORDS (Config Row 6: キャラクター戦跡表示 SYSTEM/score.dat) ----------------
+        if (state == AppState::Records) {
+            int prev_r = records_char_idx;
+            if (menu_left || menu_up) {
+                do { records_char_idx = (records_char_idx + 23) % 24; } while (records_char_idx == 22);
+                sounds.play(sounds.se_move);
+            }
+            if (menu_right || menu_down) {
+                do { records_char_idx = (records_char_idx + 1) % 24; } while (records_char_idx == 22);
+                sounds.play(sounds.se_move);
+            }
+            if (records_char_idx != prev_r) {
+                if (tex_rec_portrait) { SDL_DestroyTexture(tex_rec_portrait); tex_rec_portrait = nullptr; }
+                tex_rec_portrait = load_colored_portrait(ren, data_root, kGridRoster[records_char_idx], ColorChoice{});
+            }
+            if (menu_cancel || btn_plus) {
+                sounds.play(sounds.se_cancel);
+                state = AppState::Config;
+                continue;
+            }
+            SDL_SetRenderDrawColor(ren, 255, 255, 255, 255);
+            SDL_RenderClear(ren);
+            if (tex_cfg_bg) {
+                SDL_Rect dst{0, 0, kLogicalW, kLogicalH};
+                SDL_RenderCopy(ren, tex_cfg_bg, nullptr, &dst);
+            }
+            if (tex_rec_portrait) {
+                SDL_Rect pdst{190, 0, kLogicalW, kLogicalH};
+                SDL_RenderCopy(ren, tex_rec_portrait, nullptr, &pdst);
+            }
+            if (tex_score) {
+                SDL_Rect hdr_s{0, 4, 320, 14};
+                SDL_Rect hdr_d{0, 14, 640, 28};
+                SDL_RenderCopy(ren, tex_score, &hdr_s, &hdr_d);
+
+                const efz::CharRecord& rec = char_records[records_char_idx];
+                int vals[5] = {rec.uses, rec.wins, rec.losses, rec.max_damage, rec.max_combo};
+                static constexpr int kRowY[5] = {143, 161, 179, 197, 215};
+                for (int r = 0; r < 5; ++r) {
+                    int dy = 210 + r * 38;
+                    SDL_Rect rs{0, kRowY[r], 320, 14};
+                    SDL_Rect rd{0, dy, 640, 28};
+                    SDL_RenderCopy(ren, tex_score, &rs, &rd);
+                    // Draw value using authentic score.dat outlined bitmap digits (y=241, h=11, 16px pitch)
+                    char vbuf[16];
+                    std::snprintf(vbuf, sizeof(vbuf), "%d", vals[r]);
+                    int len = static_cast<int>(std::string(vbuf).size());
+                    int start_x = 460 - len * 24;
+                    for (int k = 0; k < len; ++k) {
+                        int d = vbuf[k] - '0';
+                        if (d < 0 || d > 9) continue;
+                        SDL_Rect ds{d * 16, 241, 14, 11};
+                        SDL_Rect dd{start_x + k * 24, dy + 3, 24, 22};
+                        SDL_RenderCopy(ren, tex_score, &ds, &dd);
+                    }
+                }
+                draw_mini_text(ren, kGridRoster[records_char_idx], 28, 174, 3, 255, 240, 150);
             }
             SDL_RenderPresent(ren);
             continue;
@@ -3323,6 +3884,7 @@ int main(int argc, char* argv[]) {
                         continue;
                     } else if (replay_action == 1 && live_recording.valid) {
                         replay_slots[replay_cursor] = live_recording;
+                        efz::save_replay_slot(data_root, replay_cursor, replay_slots[replay_cursor]);
                         replay_in_action = false;
                         sounds.play(sounds.se_confirm);
                     } else {
@@ -3339,7 +3901,7 @@ int main(int argc, char* argv[]) {
                 SDL_RenderCopy(ren, tex_replay_bg, nullptr, &dst);
             }
             if (tex_replay_ob) {
-                SDL_Rect hdr_s{0, 6, 320, 15};
+                SDL_Rect hdr_s{0, (replay_cursor == 9) ? 6 : 25, 320, 15};
                 SDL_Rect hdr_d{0, 12, 640, 30};
                 SDL_RenderCopy(ren, tex_replay_ob, &hdr_s, &hdr_d);
 
@@ -3397,30 +3959,72 @@ int main(int argc, char* argv[]) {
         // ---------------- STATE: RESULT (SYSTEM/WINNER.dat + result.dat + <CHAR>/00.dat) ----------------
         if (state == AppState::Result) {
             result_timer++;
-            if (menu_confirm && result_timer >= 35) {
-                sounds.play(sounds.se_confirm);
-                if (mode == GameMode::Arcade && last_winner_side == 1) {
-                    arcade_stage++;
-                    if (arcade_stage > 8) {
+            bool arcade_defeat = (mode == GameMode::Arcade && last_winner_side == 2);
+            if (arcade_defeat) {
+                if (result_timer >= 28) {
+                    int prev_sec = std::max(0, std::min(9, (continue_frames - 1) / 60));
+                    continue_frames--;
+                    int cur_sec = std::max(0, std::min(9, (continue_frames - 1) / 60));
+                    if (cur_sec != prev_sec && continue_frames > 0) {
+                        sounds.play(sounds.se_move);
+                    }
+                    if (menu_left || menu_right || menu_up || menu_down) {
+                        continue_cursor = 1 - continue_cursor;
+                        sounds.play(sounds.se_move);
+                    }
+                    if (menu_cancel) {
+                        if (continue_cursor == 0) {
+                            continue_cursor = 1;
+                            sounds.play(sounds.se_move);
+                        } else {
+                            continue_frames = 0;
+                        }
+                    }
+                    if (menu_confirm || btn_plus) {
+                        if (continue_cursor == 0) {
+                            sounds.play(sounds.se_confirm);
+                            p1_score = 0; // Authentic Arcade continue score reset
+                            start_battle_from_slots(cs_p1_slot, cs_p2_slot);
+                            continue;
+                        } else {
+                            continue_frames = 0;
+                        }
+                    }
+                    if (continue_frames <= 0) {
+                        sounds.play(sounds.se_cancel);
+                        if (audio_ok) sounds.stop_bgm();
                         arcade_stage = 1;
                         arcade_ladder_ready = false;
-                        stfr_scroll = 0.0f;
-                        if (audio_ok) sounds.play_bgm(5, false); // EFZ.exe @ 0x775a17: Staff Roll BGM05.WAV
-                        state = tex_stfr ? AppState::StaffRoll : AppState::Title;
+                        state = AppState::Title;
                         continue;
                     }
                 }
-                start_battle_from_slots(cs_p1_slot, cs_p2_slot);
-                continue;
-            }
-            if (menu_cancel || btn_plus) {
-                sounds.play(sounds.se_cancel);
-                if (audio_ok) sounds.play_bgm(0, true);
-                arcade_stage = 1;
-                arcade_ladder_ready = false;
-                cs_step = CharSelStep::PickP1Char;
-                state = AppState::CharSelect;
-                continue;
+            } else {
+                if (menu_confirm && result_timer >= 35) {
+                    sounds.play(sounds.se_confirm);
+                    if (mode == GameMode::Arcade && last_winner_side == 1) {
+                        arcade_stage++;
+                        if (arcade_stage > 8) {
+                            arcade_stage = 1;
+                            arcade_ladder_ready = false;
+                            stfr_scroll = 0.0f;
+                            if (audio_ok) sounds.play_bgm(5, false); // EFZ.exe @ 0x775a17: Staff Roll BGM05.WAV
+                            state = tex_stfr ? AppState::StaffRoll : AppState::Title;
+                            continue;
+                        }
+                    }
+                    start_battle_from_slots(cs_p1_slot, cs_p2_slot);
+                    continue;
+                }
+                if (menu_cancel || btn_plus) {
+                    sounds.play(sounds.se_cancel);
+                    if (audio_ok) sounds.play_bgm(0, true);
+                    arcade_stage = 1;
+                    arcade_ladder_ready = false;
+                    cs_step = CharSelStep::PickP1Char;
+                    state = AppState::CharSelect;
+                    continue;
+                }
             }
             SDL_SetRenderDrawColor(ren, 12, 18, 42, 255);
             SDL_RenderClear(ren);
@@ -3452,12 +4056,51 @@ int main(int argc, char* argv[]) {
             if (tex_winner && result_timer >= 16) {
                 float wt = std::min(1.0f, static_cast<float>(result_timer - 16) / 18.0f);
                 float wease = 1.0f - (1.0f - wt) * (1.0f - wt);
-                int wy = 10 - static_cast<int>((1.0f - wease) * 48.0f);
+                int wy = 14 - static_cast<int>((1.0f - wease) * 48.0f);
                 SDL_SetTextureAlphaMod(tex_winner, static_cast<Uint8>(wease * 255.0f));
-                SDL_Rect wsrc{0, 0, 320, 96};
-                SDL_Rect wdst{10, wy, 320, 96};
+                // WINNER.dat is 320x96: y=0..47 gold WINNER (1P), y=48..95 orange WINNER (2P)
+                SDL_Rect wsrc{0, (last_winner_side == 1) ? 0 : 48, 320, 48};
+                SDL_Rect wdst{10, wy, 320, 48};
                 SDL_RenderCopy(ren, tex_winner, &wsrc, &wdst);
                 SDL_SetTextureAlphaMod(tex_winner, 255);
+            }
+            if (tex_result && mode == GameMode::Arcade && result_timer >= 24) {
+                // Authentic SYSTEM/result.dat "stage 1..final result" banner in top-right (non-overlapping!)
+                static constexpr int kStageResY[8] = {4, 44, 86, 130, 170, 214, 254, 294};
+                int st_i = std::max(0, std::min(7, arcade_stage - 1));
+                SDL_Rect rsrc{0, kStageResY[st_i], 216, 42};
+                SDL_Rect rdst{kLogicalW - 228, 12, 216, 42};
+                SDL_RenderCopy(ren, tex_result, &rsrc, &rdst);
+                char sc_txt[32];
+                std::snprintf(sc_txt, sizeof(sc_txt), "SCORE %08d", p1_score);
+                draw_mini_text(ren, sc_txt, kLogicalW - 140, 58, 2, 255, 240, 140);
+            }
+            // Authentic EFZ Arcade Defeat Continue Countdown Box (SYSTEM/result.dat)
+            if (arcade_defeat && result_timer >= 28 && tex_result) {
+                SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+                SDL_SetRenderDrawColor(ren, 6, 10, 26, 178);
+                SDL_Rect dim_bg{0, 0, kLogicalW, kLogicalH};
+                SDL_RenderFillRect(ren, &dim_bg);
+
+                // "コンティニュー?" (0, 475, 154, 23) -> 308x46 centered
+                SDL_Rect c_src{0, 475, 154, 23};
+                SDL_Rect c_dst{(kLogicalW - 308) / 2, 134, 308, 46};
+                SDL_RenderCopy(ren, tex_result, &c_src, &c_dst);
+
+                // Glowing countdown digit 9..0 (digit*16, 454, 16, 21) -> 64x84 centered
+                int sec_dig = std::max(0, std::min(9, (continue_frames - 1) / 60));
+                int pulse = ((continue_frames % 60) > 50) ? 4 : 0;
+                SDL_Rect d_src{sec_dig * 16, 454, 16, 21};
+                SDL_Rect d_dst{(kLogicalW - (64 + pulse * 2)) / 2, 200 - pulse, 64 + pulse * 2, 84 + pulse * 2};
+                SDL_RenderCopy(ren, tex_result, &d_src, &d_dst);
+
+                // YES / NO (lit y=498 h=22, dim y=520 h=16)
+                SDL_Rect yes_s = (continue_cursor == 0) ? SDL_Rect{0, 498, 51, 22} : SDL_Rect{0, 520, 39, 16};
+                SDL_Rect yes_d = (continue_cursor == 0) ? SDL_Rect{186, 310, 102, 44} : SDL_Rect{198, 316, 78, 32};
+                SDL_Rect no_s  = (continue_cursor == 1) ? SDL_Rect{51, 498, 40, 22} : SDL_Rect{39, 520, 29, 16};
+                SDL_Rect no_d  = (continue_cursor == 1) ? SDL_Rect{358, 310, 80, 44} : SDL_Rect{368, 316, 58, 32};
+                SDL_RenderCopy(ren, tex_result, &yes_s, &yes_d);
+                SDL_RenderCopy(ren, tex_result, &no_s, &no_d);
             }
             // Seamless white-to-scene fade-in continuing from KO white flash
             if (result_timer < 24) {
@@ -3796,7 +4439,7 @@ int main(int argc, char* argv[]) {
         in1.down  = in1.down  || keys[SDL_SCANCODE_S] || keys[SDL_SCANCODE_DOWN];
         in1.up    = in1.up    || keys[SDL_SCANCODE_W] || keys[SDL_SCANCODE_UP];
 
-        InputState in2 = p2_ai ? compute_ai_input(p2, p1) : poll_pad_input(pads[1], prev_p2_btns);
+        InputState in2 = p2_ai ? compute_ai_input(p2, p1, cfg_cpu_lv) : poll_pad_input(pads[1], prev_p2_btns);
         if (replay_playing && replay_play_slot >= 0 && replay_play_slot < 9) {
             const auto& rs = replay_slots[replay_play_slot];
             if (replay_play_frame < rs.p1_frames.size()) {
@@ -3811,8 +4454,8 @@ int main(int argc, char* argv[]) {
             }
         } else if (!replay_playing && live_recording.p1_frames.size() < 18000) {
             live_recording.valid = true;
-            live_recording.p1_slot = cs_p1_slot;
-            live_recording.p2_slot = cs_p2_slot;
+            live_recording.p1_slot = p1.grid_slot;
+            live_recording.p2_slot = p2.grid_slot;
             live_recording.stage_idx = stage_idx;
             live_recording.p1_frames.push_back(pack_input(in1));
             live_recording.p2_frames.push_back(pack_input(in2));
@@ -3840,7 +4483,10 @@ int main(int argc, char* argv[]) {
                 if (!dbl) {
                     Fighter& winner = (p2.hp <= 0) ? p1 : p2;
                     if (winner.grounded && winner.hp > 0) {
-                        int32_t vpat = (winner.find_pattern_index(180) >= 0) ? 180 : 171;
+                        int32_t w_cands[] = {180, 181, 182, 172, 173, 174, 175, 176, 177};
+                        int32_t w_ok[9]; int w_cnt = 0;
+                        for (int32_t wp : w_cands) if (winner.find_pattern_index(wp) >= 0) w_ok[w_cnt++] = wp;
+                        int32_t vpat = (w_cnt > 0) ? w_ok[std::rand() % w_cnt] : 171;
                         winner.set_pattern_by_id(vpat, true);
                     }
                 }
@@ -3849,21 +4495,42 @@ int main(int argc, char* argv[]) {
                 ko_timer = 0;
                 bool match_over = (p1_wins >= rounds_to_win || p2_wins >= rounds_to_win);
                 if (match_over) {
+                    if (replay_playing) {
+                        replay_playing = false;
+                        if (audio_ok) sounds.play_bgm(7, true);
+                        state = AppState::Replay;
+                        continue;
+                    }
                     last_winner_side = (p1_wins >= p2_wins) ? 1 : 2;
+                    if (p1.grid_slot >= 0 && p1.grid_slot < 24 && p1.grid_slot != 22) {
+                        if (last_winner_side == 1) char_records[p1.grid_slot].wins++;
+                        else char_records[p1.grid_slot].losses++;
+                    }
+                    if (p2.grid_slot >= 0 && p2.grid_slot < 24 && p2.grid_slot != 22) {
+                        if (last_winner_side == 2) char_records[p2.grid_slot].wins++;
+                        else char_records[p2.grid_slot].losses++;
+                    }
+                    efz::save_records(data_root, char_records);
                     const Fighter& wf = (last_winner_side == 1) ? p1 : p2;
                     const ColorChoice& wcol = (last_winner_side == 1) ? p1_col : p2_col;
                     if (tex_win_portrait) { SDL_DestroyTexture(tex_win_portrait); tex_win_portrait = nullptr; }
                     if (tex_win_quote) { SDL_DestroyTexture(tex_win_quote); tex_win_quote = nullptr; }
                     // Load authentic full-size winner portrait + Japanese speech-bubble victory quote (SYSTEM/<CHAR>/00..03.dat)!
                     tex_win_portrait = load_colored_portrait(ren, data_root, wf.char_name, wcol);
-                    tex_win_quote = load_win_quote(ren, data_root, wf.char_name);
+                    const Fighter& lf_opp = (last_winner_side == 1) ? p2 : p1;
+                    bool is_arc_clear = (mode == GameMode::Arcade && last_winner_side == 1 && arcade_stage == 8);
+                    tex_win_quote = load_win_quote(ren, data_root, wf.char_name, lf_opp.grid_slot, is_arc_clear);
                     int win_bgm = (mode == GameMode::Arcade && last_winner_side == 1 && arcade_stage == 8) ? 4 : 2;
                     if (audio_ok) sounds.play_bgm(win_bgm, false); // EFZ.exe: BGM02 Victory / BGM04 Final Boss Clear
                     result_timer = 0;
+                    continue_cursor = 0;
+                    continue_frames = 600;
                     state = AppState::Result;
                     continue;
                 } else {
                     round_num++;
+                    cam_x = 160.0f;
+                    cam_y = 240.0f;
                 }
                 p1.reset_round(530.0f, true, match_over);
                 p2.reset_round(750.0f, false, match_over);
@@ -3891,10 +4558,23 @@ int main(int argc, char* argv[]) {
                 p1.update(in1, p2.x, round_over || intro_lock, sounds, fx, super_freeze);
                 p2.update(in2, p1.x, round_over || intro_lock, sounds, fx, super_freeze);
                 resolve_pushboxes(p1, p2);
+                fx.simple_fx = (cfg_fx_idx == 0);
+                int battle_dmg_pct = (cfg_dmg_idx == 0) ? 50 : ((cfg_dmg_idx == 2) ? 200 : 100);
                 if (!round_over && !intro_lock) {
                     check_close_throw_and_recoil(p1, p2, in1, in2, sounds, fx, hitstop, infinite_hp);
-                    check_attack_hit(p1, p2, in2, sounds, fx, hitstop, infinite_hp);
-                    check_attack_hit(p2, p1, in1, sounds, fx, hitstop, infinite_hp);
+                    check_attack_hit(p1, p2, in2, sounds, fx, hitstop, infinite_hp, cam_shake, p1_score, battle_dmg_pct);
+                    check_attack_hit(p2, p1, in1, sounds, fx, hitstop, infinite_hp, cam_shake, p2_score, battle_dmg_pct);
+                    auto upd_rec = [&](const Fighter& f) {
+                        if (!replay_playing && mode != GameMode::Practice &&
+                            f.grid_slot >= 0 && f.grid_slot < 24 && f.grid_slot != 22) {
+                            if (f.combo_count > char_records[f.grid_slot].max_combo)
+                                char_records[f.grid_slot].max_combo = f.combo_count;
+                            if (f.combo_damage * 10 > char_records[f.grid_slot].max_damage)
+                                char_records[f.grid_slot].max_damage = f.combo_damage * 10;
+                        }
+                    };
+                    upd_rec(p1);
+                    upd_rec(p2);
                 }
             }
         }
@@ -3910,13 +4590,26 @@ int main(int argc, char* argv[]) {
         float target_cam_y = std::max(150.0f, 240.0f - lift);
         cam_x += (target_cam_x - cam_x) * 0.18f;
         cam_y += (target_cam_y - cam_y) * 0.18f;
-        int cam_x_px = static_cast<int>(cam_x * 2.0f);
-        int cam_y_px = static_cast<int>((cam_y - 240.0f) * 2.0f);
+        int shake_dx = 0, shake_dy = 0;
+        if (cam_shake > 0) {
+            shake_dx = ((cam_shake & 1) ? 1 : -1) * std::min(10, cam_shake);
+            shake_dy = ((cam_shake & 2) ? 1 : -1) * std::min(6, (cam_shake + 1) / 2);
+            cam_shake--;
+        }
+        int cam_x_px = static_cast<int>(cam_x * 2.0f) + shake_dx;
+        int cam_y_px = static_cast<int>((cam_y - 240.0f) * 2.0f) + shake_dy;
 
         bool super_active = (p1.move_tier == 5 || p2.move_tier == 5);
         if (super_freeze > 0) {
-            // Original EFZ Super Freeze: pure black background for dramatic Super Flash
-            SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
+            // Original EFZ Super Freeze: dramatic darkened stage spotlight for Super Flash
+            SDL_Texture* freeze_bg = bg_b_tex ? bg_b_tex : bg_tex;
+            if (freeze_bg) {
+                SDL_Rect bg_src{static_cast<int>(cam_x), static_cast<int>(cam_y), 320, 240};
+                SDL_Rect bg_dst{0, 0, kLogicalW, kLogicalH};
+                SDL_RenderCopy(ren, freeze_bg, &bg_src, &bg_dst);
+            }
+            SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+            SDL_SetRenderDrawColor(ren, 0, 0, 12, 212);
             SDL_Rect full{0, 0, kLogicalW, kLogicalH};
             SDL_RenderFillRect(ren, &full);
         } else {
@@ -3977,9 +4670,16 @@ int main(int argc, char* argv[]) {
             SDL_Rect full{0, 0, kLogicalW, kLogicalH};
             SDL_RenderFillRect(ren, &full);
         }
-        SDL_RenderPresent(ren);
+        render_frame_parity++;
+        if (cfg_fps_idx != 0 || (render_frame_parity & 1) == 0) {
+            SDL_RenderPresent(ren);
+        }
     }
 
+    persist_config();
+    efz::save_records(data_root, char_records);
+    if (tex_gallery) SDL_DestroyTexture(tex_gallery);
+    if (tex_rec_portrait) SDL_DestroyTexture(tex_rec_portrait);
     if (p1_portrait_tex) SDL_DestroyTexture(p1_portrait_tex);
     if (p2_portrait_tex) SDL_DestroyTexture(p2_portrait_tex);
     if (tex_title_bg) SDL_DestroyTexture(tex_title_bg);
@@ -3994,9 +4694,11 @@ int main(int argc, char* argv[]) {
     p1.destroy();
     p2.destroy();
     stage_anim.destroy();
+    if (tex_score) SDL_DestroyTexture(tex_score);
     if (tex_winner) SDL_DestroyTexture(tex_winner);
     if (tex_result) SDL_DestroyTexture(tex_result);
     if (tex_cfg_bg) SDL_DestroyTexture(tex_cfg_bg);
+    if (tex_cfg_alt) SDL_DestroyTexture(tex_cfg_alt);
     if (tex_cfg_ob) SDL_DestroyTexture(tex_cfg_ob);
     if (tex_replay_bg) SDL_DestroyTexture(tex_replay_bg);
     if (tex_replay_ob) SDL_DestroyTexture(tex_replay_ob);
